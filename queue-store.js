@@ -174,8 +174,38 @@
         namePattern: typeof options.namePattern === "string" ? options.namePattern.slice(0, 80) : "",
         groupFirst: options.groupFirst === "bg" ? "bg" : "char",
         resume: normalizeResume(options.resume),
+        progress: normalizeProgress(options.progress),
+        runOrder: options.runOrder === "turns" ? "turns" : "each",
+        turnSize: [1, 3, 5, 10, 20].includes(Number(options.turnSize)) ? Number(options.turnSize) : 5,
+        charSort: ["asc", "desc"].includes(options.charSort) ? options.charSort : "",
       },
     };
+  }
+
+  // How many pictures each item already has in the run being worked through,
+  // keyed by its save name (progressKey), not its id: a queue rebuilt from the
+  // combination screen gets new ids but the same names, so the count carries over.
+  function normalizeProgress(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const out = {};
+    let n = 0;
+    for (const [key, raw] of Object.entries(value)) {
+      const done = Math.floor(Number(raw) || 0);
+      if (!key || done <= 0) continue;
+      out[String(key).slice(0, 120)] = Math.min(MAX_COUNT, done);
+      if ((n += 1) >= 20000) break;
+    }
+    return out;
+  }
+  // Save name + which one of that name it is (two items may share a name).
+  function progressKeys(items) {
+    const seen = new Map();
+    return (items || []).map((item) => {
+      const title = normalizeTitle(item?.title);
+      const k = seen.get(title) || 0;
+      seen.set(title, k + 1);
+      return k ? `${title}#${k + 1}` : title;
+    });
   }
 
   // Where a stopped queue run left off: the item (by id) and how many of its
@@ -419,6 +449,7 @@
     normalizePrompt,
     normalizeState,
     normalizeTitle,
+    progressKeys,
     parseExportEnvelope,
     sanitizeFileName,
   };

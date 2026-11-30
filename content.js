@@ -3440,7 +3440,7 @@
     if (queueRun.active) {
       const running = queueRun.items[queueRun.index];
       if (running) {
-        void saveResume(running.id, (queueRun.doneOffset || 0) + saveContext.counter);
+        void saveProgress(queueRun.keys?.[queueRun.index], (queueRun.doneOffset || 0) + saveContext.counter);
         // keep the running row's "n/N장" current
         const index = getItemIndexById(running.id);
         const sub = ui.queueList?.querySelector(`.ias-qcard[data-id="${CSS.escape(running.id)}"] .ias-row-sub`);
@@ -3868,7 +3868,25 @@
   async function loadQueueState() {
     const result = await storageGet("local", [QUEUE_STORAGE_KEY]);
     queueState = Store.normalizeState(result[QUEUE_STORAGE_KEY]);
+    migrateResume();
     return queueState;
+  }
+  // Before 1.20 a stop was saved as one point (item id + pictures). Turn it into
+  // per-item counts: everything before it done, it partly done.
+  function migrateResume() {
+    const r = queueState.options.resume;
+    if (!r) return;
+    queueState.options.resume = null;
+    if (Object.keys(queueState.options.progress || {}).length) return;
+    const index = getItemIndexById(r.itemId);
+    if (index < 0) return;
+    const keys = Store.progressKeys(queueState.items);
+    const progress = {};
+    queueState.items.forEach((item, i) => {
+      const done = i < index ? item.count || 0 : i === index ? r.done : 0;
+      if (done > 0) progress[keys[i]] = done;
+    });
+    queueState.options.progress = progress;
   }
 
   async function persistQueueState() {
@@ -3881,26 +3899,40 @@
   // --- 이어서 생성: where a stopped (or interrupted) queue run left off --------
   // Saved after every picture, so stopping, an error, an extension update or a
   // closed tab all leave a point to continue from.
+  // Kept per item, by save name (Store.progressKeys): how many pictures each
+  // already has. So 「이어서 생성」 only makes what is missing, item by item — also
+  // after the queue was rebuilt or reordered, since the names stay the same.
+  function itemDoneCounts(items = queueState.items) {
+    const keys = Store.progressKeys(items);
+    const progress = queueState.options?.progress || {};
+    return items.map((item, i) => Math.min(item.count || 0, progress[keys[i]] || 0));
+  }
   function resumePoint() {
-    const r = queueState.options?.resume;
-    if (!r) return null;
-    let index = getItemIndexById(r.itemId);
+    const done = itemDoneCounts();
+    if (!done.some((d) => d > 0)) return null;
+    const index = queueState.items.findIndex((item, i) => done[i] < (item.count || 0));
     if (index < 0) return null;
-    let done = r.done;
-    if (done >= (queueState.items[index].count || 0)) {
-      index += 1;
-      done = 0;
-    }
-    if (index >= queueState.items.length || (index === 0 && done === 0)) return null;
-    return { index, done, item: queueState.items[index] };
+    const left = queueState.items.reduce((n, item, i) => n + Math.max(0, (item.count || 0) - done[i]), 0);
+    return { index, done: done[index], item: queueState.items[index], left };
   }
   let resumeWrite = Promise.resolve();
-  function saveResume(itemId, done = 0) {
-    queueState.options.resume = itemId ? { itemId, done, at: Date.now() } : null;
+  function writeProgress() {
     resumeWrite = resumeWrite
       .then(() => storageSet("local", { [QUEUE_STORAGE_KEY]: Store.normalizeState(queueState) }))
       .catch(() => {});
     return resumeWrite;
+  }
+  function saveProgress(key, done) {
+    if (!key) return resumeWrite;
+    const progress = (queueState.options.progress ||= {});
+    if (done > 0) progress[key] = done;
+    else delete progress[key];
+    return writeProgress();
+  }
+  function clearProgress() {
+    queueState.options.progress = {};
+    queueState.options.resume = null;
+    return writeProgress();
   }
 
   function getItemIndexById(id) {
@@ -4104,7 +4136,7 @@
     }
   }
 
-  function runQueueItemAt(index, runToken, skip = 0) {
+  function runQueueItemAt(index, runToken, take = 1) {
     return new Promise((resolve) => {
       const item = queueRun.items[index];
       if (!item) {
@@ -4143,7 +4175,7 @@
         const applyStartedAt = Date.now();
         const startResult = await startAutoGenerate({
           shouldContinue: () => queueRun.active && runToken === queueRun.token,
-          target: Math.max(1, item.count - skip),
+          target: Math.max(1, take),
           saveName: item.title,
           folderName: item.folderName || "",
           axes: item.axes || null,
@@ -4199,18 +4231,22 @@
     syncBackgroundKeepAlive();
     queueRun.token += 1;
     const runToken = queueRun.token;
+    if (!start) await clearProgress();
     queueRun.items = queueState.items.map((item) => Store.cloneJson(item));
+    queueRun.keys = Store.progressKeys(queueRun.items);
     queueRun.loop = Boolean(queueState.options.loop);
+    const turns = queueState.options.runOrder === "turns";
+    const turnSize = queueState.options.turnSize || 5;
     logEvent("info", `대기열 실행 시작 · ${queueRun.items.length}개 항목 · 반복 ${queueRun.loop ? "켜짐" : "꺼짐"}`,
       queueRun.items.map((item, i) => `${i + 1}. ${item.title} · ${item.count}장 · 캐릭터 ${splitCharacterBlocks(item.characterPrompt).length}명`).join("\n"));
     queueRun.index = 0;
     queueRun.doneOffset = 0;
-    queueRun.totalGenerated = start
-      ? queueRun.items.slice(0, start.index).reduce((n, it) => n + (it.count || 0), 0) + start.done
-      : 0;
+    const doneOf = (i) => Math.min(queueRun.items[i].count || 0, queueState.options.progress?.[queueRun.keys[i]] || 0);
+    queueRun.totalGenerated = queueRun.items.reduce((n, _, i) => n + doneOf(i), 0);
     if (start) {
-      logEvent("info", `이어서 생성 · ${start.index + 1}번째 「${start.item.title}」 ${start.done}/${start.item.count}장부터`);
+      logEvent("info", `이어서 생성 · 남은 ${start.left}장 · 이미 다 뽑은 항목은 건너뜀`);
     }
+    if (turns) logEvent("info", `돌아가며 뽑기 · 항목마다 ${turnSize}장씩`);
     resetEtaTracker();
     renderControls();
     renderQueue();
@@ -4221,39 +4257,53 @@
 
     let interrupted = false;
     let interruptionError = "";
-    let firstPass = true;
     do {
-      for (let i = firstPass && start ? start.index : 0; i < queueRun.items.length; i += 1) {
-        if (!queueRun.active || runToken !== queueRun.token) {
-          interrupted = true;
-          break;
+      // 한 항목씩: one pass makes each item's missing pictures in one go.
+      // 돌아가며: passes of turnSize pictures per item until none is missing,
+      // so a stop at any point leaves every item about as far along.
+      let progressed = true;
+      passes: while (progressed) {
+        progressed = false;
+        for (let i = 0; i < queueRun.items.length; i += 1) {
+          if (!queueRun.active || runToken !== queueRun.token) {
+            interrupted = true;
+            break passes;
+          }
+          const item = queueRun.items[i];
+          const done = doneOf(i);
+          const left = (item.count || 0) - done;
+          if (left <= 0) continue;
+          const take = turns ? Math.min(turnSize, left) : left;
+          queueRun.index = i;
+          renderQueue();
+          renderControls();
+          const totalAll = queueTotalImages();
+          const overallAtStart = totalAll > 0
+            ? Math.min(100, Math.round((queueRun.totalGenerated / totalAll) * 100))
+            : 0;
+          noteProgress(`대기열 ${i + 1}/${queueRun.items.length} · ${item.title} · 항목 ${done}/${item.count || 0}장 · 이번에 ${take}장 · 전체 ${overallAtStart}%`);
+          queueRun.doneOffset = done;
+          const result = await runQueueItemAt(i, runToken, take);
+          if (result?.cancelled || !queueRun.active || runToken !== queueRun.token) {
+            interrupted = true;
+            break passes;
+          }
+          if (!result?.ok) {
+            interrupted = true;
+            interruptionError = result?.error || "원인이 보고되지 않은 오류 (직전 경고 문구를 확인하세요)";
+            setStatus(`대기열 중단: ${interruptionError}`, "warn");
+            break passes;
+          }
+          await saveProgress(queueRun.keys[i], Math.max(doneOf(i), done + take));
+          queueRun.totalGenerated += take;
+          progressed = true;
         }
-        queueRun.index = i;
-        renderQueue();
-        renderControls();
-        const item = queueRun.items[i];
-        const totalAll = queueTotalImages();
-        const overallAtStart = totalAll > 0
-          ? Math.min(100, Math.round((queueRun.totalGenerated / totalAll) * 100))
-          : 0;
-        noteProgress(`대기열 ${i + 1}/${queueRun.items.length} · ${item.title} · 항목 0/${item.count || 0}장 (0%) · 전체 ${overallAtStart}%`);
-        const skip = firstPass && start && i === start.index ? start.done : 0;
-        queueRun.doneOffset = skip;
-        await saveResume(item.id, skip);
-        const result = await runQueueItemAt(i, runToken, skip);
-        if (result?.cancelled || !queueRun.active || runToken !== queueRun.token) {
-          interrupted = true;
-          break;
-        }
-        if (!result?.ok) {
-          interrupted = true;
-          interruptionError = result?.error || "원인이 보고되지 않은 오류 (직전 경고 문구를 확인하세요)";
-          setStatus(`대기열 중단: ${interruptionError}`, "warn");
-          break;
-        }
-        queueRun.totalGenerated += item.count - skip;
       }
-      firstPass = false;
+      if (!interrupted && queueRun.loop && queueRun.active && runToken === queueRun.token) {
+        // 반복: the next round starts every item from 0 again
+        await clearProgress();
+        queueRun.totalGenerated = 0;
+      }
     } while (!interrupted && queueRun.active && runToken === queueRun.token && queueRun.loop);
 
     await finishQueueRun({ completedNormally: !interrupted, error: interruptionError });
@@ -4273,7 +4323,7 @@
     renderQueue();
     renderControls();
     if (completedNormally) {
-      await saveResume(null);
+      await clearProgress();
       renderQueue();
       renderControls();
       await playSound("stop.mp3");
@@ -4284,7 +4334,7 @@
     } else if (error) {
       setStatus(`대기열 중단: ${error}`, "warn");
     } else {
-      setStatus(resumePoint() ? "멈췄어요. 「이어서 생성」을 누르면 멈춘 데서부터 해요." : "대기열 실행을 중지했어요.", "warn");
+      setStatus(resumePoint() ? "멈췄어요. 「이어서 생성」을 누르면 항목마다 모자란 장수만 뽑아요." : "대기열 실행을 중지했어요.", "warn");
     }
   }
 
@@ -4774,6 +4824,7 @@
     }
     await loadQueueState();
     queueState.items.push(...items);
+    applySavedCharSort();
     if (!String(queueState.options.globalBase || "").trim()) {
       queueState.options.globalBase = base;
     }
@@ -4801,8 +4852,12 @@
     }))) {
       return;
     }
-    queueState = Store.normalizeState({ items, options: genBaseOptions(base, baseNeg) });
-    selectedQueueId = items[0].id;
+    // the run settings and how far each name already got stay: a rebuilt queue
+    // with the same names continues where the old one stopped
+    const keep = queueState.options;
+    queueState = Store.normalizeState({ items, options: { ...genBaseOptions(base, baseNeg), progress: keep.progress, runOrder: keep.runOrder, turnSize: keep.turnSize, charSort: keep.charSort, groupFirst: keep.groupFirst } });
+    applySavedCharSort();
+    selectedQueueId = queueState.items[0].id;
     await persistQueueState();
     setActiveTab("queue");
     setStatus(`대기열을 이 조합 ${items.length}개로 새로 채웠어요.`, "ok");
@@ -7635,7 +7690,7 @@
       if (label) {
         label.textContent = queueRun.active ? "멈추기" : rp ? "이어서 생성" : "생성 시작";
       }
-      ui.queueRunButton.title = rp ? `${rp.index + 1}번째 「${rp.item.title}」 ${rp.done}/${rp.item.count}장부터 이어서 해요` : "";
+      ui.queueRunButton.title = rp ? `항목마다 모자란 장수만 뽑아요 · 남은 ${rp.left}장 (다 뽑은 항목은 건너뛰어요)` : "";
       if (ui.queueRestartButton) ui.queueRestartButton.hidden = !rp;
       ui.queueRunButton.dataset.active = queueRun.active ? "true" : "false";
       swapButtonIcon(ui.queueRunButton, queueRun.active ? "stop" : "play_arrow");
@@ -7848,8 +7903,30 @@
 
   // Regroup the whole queue: by the chosen order of characters (or backgrounds)
   // first, then the other axis, keeping the original order inside a group.
-  async function applyQueueGrouping(axis, order) {
+  const koCompare = (a, b) => String(a).localeCompare(String(b), "ko", { numeric: true });
+  function charSortOrder(dir) {
+    const names = queueGroups("char").map((g) => g.name).sort(koCompare);
+    return dir === "desc" ? names.reverse() : names;
+  }
+  // 가나다순 / 역순: remembered, and used again whenever the combination screen
+  // fills or adds to the queue. Moving a chip by hand goes back to 직접.
+  async function sortQueueChars(dir) {
     if (queueRun.active) return;
+    queueState.options.charSort = dir;
+    if (dir) groupQueueItems("char", charSortOrder(dir));
+    await persistQueueState();
+  }
+  function applySavedCharSort() {
+    const dir = queueState.options.charSort;
+    if (dir) groupQueueItems("char", charSortOrder(dir));
+  }
+  async function applyQueueGrouping(axis, order, { manual = true } = {}) {
+    if (queueRun.active) return;
+    if (manual && axis === "char") queueState.options.charSort = "";
+    groupQueueItems(axis, order);
+    await persistQueueState();
+  }
+  function groupQueueItems(axis, order) {
     const first = queueState.options.groupFirst === "bg" ? "bg" : "char";
     const second = first === "char" ? "bg" : "char";
     const orders = { char: queueGroups("char").map((g) => g.name), bg: queueGroups("bg").map((g) => g.name) };
@@ -7862,7 +7939,6 @@
     });
     keyed.sort((x, y) => x.a - y.a || x.b - y.b || x.i - y.i);
     queueState.items = keyed.map((k) => k.item);
-    await persistQueueState();
   }
 
   function ensureSelection() {
@@ -7894,14 +7970,10 @@
     if (queueRun.active && index === queueRun.index) {
       return "running";
     }
-    if (queueRun.active && index < queueRun.index) {
-      return "done";
-    }
-    if (!queueRun.active) {
-      const rp = resumePoint();
-      if (rp && index < rp.index) return "done";
-      if (rp && index === rp.index) return "paused";
-    }
+    const item = queueState.items[index];
+    const done = item ? itemDoneCounts()[index] : 0;
+    if (item && done > 0 && done >= (item.count || 0)) return "done";
+    if (done > 0) return "paused";
     return "wait";
   }
 
@@ -7912,7 +7984,7 @@
       return `만드는 중 · ${done}/${item.count}장`;
     }
     if (status === "paused") {
-      return `${resumePoint()?.done || 0}/${item.count}장에서 멈춤 · 여기서부터 이어서 해요`;
+      return `${itemDoneCounts()[index] || 0}/${item.count}장 뽑음 · 남은 ${item.count - (itemDoneCounts()[index] || 0)}장은 이어서`;
     }
     if (status === "done") {
       return `${item.count}장 끝남`;
@@ -7950,7 +8022,7 @@
       order.dataset.view = "order";
       order.setAttribute("role", "option");
       order.setAttribute("aria-selected", String(selectedQueueId === "order"));
-      order.innerHTML = '<span class="ias-row-mark" aria-hidden="true">⇅</span><span class="ias-row-text"><span class="ias-row-title">캐릭터별 순서</span><span class="ias-row-sub">캐릭터 · 배경 묶어서 바꾸기</span></span>';
+      order.innerHTML = '<span class="ias-row-mark" aria-hidden="true">⇅</span><span class="ias-row-text"><span class="ias-row-title">캐릭터별 순서</span><span class="ias-row-sub">가나다순 · 돌아가며 뽑기 · 묶어서 바꾸기</span></span>';
       ui.queueList.append(order);
     }
     const sep = document.createElement("div");
@@ -8081,9 +8153,16 @@
       const chipRow = (axis) => queueGroups(axis).map((g, i) => `<button type="button" class="ias-chip ias-chip-round ias-order-chip" draggable="${!queueRun.active}" data-axis="${axis}" data-name="${escapeAttr(g.name)}" data-index="${i}" title="끌어서 순서 바꾸기 · 누르면 맨 앞으로">${escapeHtml(g.name || (axis === "bg" ? "배경 모름" : "이름 없음"))}<span class="ias-chip-count">${g.count}</span></button>`).join("");
       const bgGroups = queueGroups("bg");
       const hasBg = bgGroups.some((g) => g.name);
+      const sortDir = queueState.options.charSort || "";
+      const turns = queueState.options.runOrder === "turns";
+      const turnSize = queueState.options.turnSize || 5;
+      const seg = (attr, value, label, on) => `<button type="button" class="ias-seg-btn" ${attr}="${value}" aria-selected="${on}">${label}</button>`;
       body.innerHTML = `
         <span class="ias-detail-title">캐릭터별 순서</span>
         <span class="ias-detail-meta">칩을 <b>끌어서</b> 순서를 바꾸거나, <b>누르면 맨 앞으로</b> 와요. 대기열 전체가 그 순서로 묶여요. 묶음 안의 순서는 그대로예요.</span>
+        <span class="ias-field-label">캐릭터 순서</span>
+        <div class="ias-seg" role="radiogroup" aria-label="캐릭터 순서">${seg("data-char-sort", "", "직접", !sortDir)}${seg("data-char-sort", "asc", "가나다순", sortDir === "asc")}${seg("data-char-sort", "desc", "가나다 역순", sortDir === "desc")}</div>
+        <span class="ias-detail-meta">가나다순·역순은 기억해 둬요. 조합에서 대기열을 새로 채우거나 더할 때도 그 순서로 정렬돼요.</span>
         <span class="ias-field-label">캐릭터</span>
         <div class="ias-chips ias-order-chips" data-axis="char">${chipRow("char")}</div>
         <span class="ias-field-label">배경</span>
@@ -8091,6 +8170,11 @@
         ${hasBg ? `<span class="ias-field-label">먼저 묶을 것</span>
         <div class="ias-seg" role="radiogroup" aria-label="먼저 묶을 것"><button type="button" class="ias-seg-btn" data-group-first="char" aria-selected="${first === "char"}">캐릭터별로</button><button type="button" class="ias-seg-btn" data-group-first="bg" aria-selected="${first === "bg"}">배경별로</button></div>
         <span class="ias-detail-meta">예: 김윤자를 누르고 밤을 누르면, 김윤자 밤 → 김윤자 나머지 → 다른 캐릭터 순서가 돼요.</span>` : ""}
+        <span class="ias-field-label">뽑는 방식</span>
+        <div class="ias-seg" role="radiogroup" aria-label="뽑는 방식">${seg("data-run-order", "each", "한 항목씩 끝까지", !turns)}${seg("data-run-order", "turns", "돌아가며 조금씩", turns)}</div>
+        ${turns ? `<div class="ias-seg" role="radiogroup" aria-label="한 번에 뽑을 장수">${[1, 3, 5, 10, 20].map((n) => seg("data-turn-size", n, `${n}장씩`, n === turnSize)).join("")}</div>
+        <span class="ias-detail-meta">항목마다 ${turnSize}장씩 뽑고 다음 항목으로 넘어가요. 중간에 멈춰도 캐릭터마다 고르게 쌓여요. (항목을 바꿀 때마다 프롬프트를 다시 넣어서 조금 느려요)</span>` : '<span class="ias-detail-meta">한 항목의 장수를 다 뽑고 다음 항목으로 가요.</span>'}
+        <span class="ias-detail-meta">멈춘 뒤 대기열을 다시 채워도, <b>저장 이름이 같은 항목</b>은 이미 뽑은 장수를 기억해요. 「이어서 생성」은 항목마다 모자란 만큼만 뽑아요. 처음부터 다시 하려면 「처음부터」를 눌러요.</span>
         ${queueRun.active ? '<span class="ias-detail-meta">생성 중에는 순서를 바꿀 수 없어요.</span>' : ""}`;
       if (queueRun.active) body.querySelectorAll("button").forEach((b) => { b.disabled = true; });
       return;
@@ -8273,7 +8357,24 @@
     if (groupFirst) {
       queueState.options.groupFirst = groupFirst.dataset.groupFirst;
       const axis = groupFirst.dataset.groupFirst;
-      void applyQueueGrouping(axis, queueGroups(axis).map((g) => g.name));
+      void applyQueueGrouping(axis, axis === "char" && queueState.options.charSort ? charSortOrder(queueState.options.charSort) : queueGroups(axis).map((g) => g.name), { manual: false });
+      return;
+    }
+    const charSort = target.closest("[data-char-sort]");
+    if (charSort && !queueRun.active) {
+      void sortQueueChars(charSort.dataset.charSort);
+      return;
+    }
+    const runOrder = target.closest("[data-run-order]");
+    if (runOrder && !queueRun.active) {
+      queueState.options.runOrder = runOrder.dataset.runOrder;
+      void persistQueueState();
+      return;
+    }
+    const turnSize = target.closest("[data-turn-size]");
+    if (turnSize && !queueRun.active) {
+      queueState.options.turnSize = Number(turnSize.dataset.turnSize);
+      void persistQueueState();
       return;
     }
     const orderChip = target.closest(".ias-order-chip");
