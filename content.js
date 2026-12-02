@@ -95,6 +95,8 @@
 
   const SYNC_KEYS = [
     "intervalTime",
+    "intervalMin",
+    "intervalMax",
     "gcount",
     "singleSaveName",
     "saveFolder",
@@ -204,6 +206,36 @@
   function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
+
+  // --- 생성 간격 -------------------------------------------------------------
+  // NovelAI pushes accounts that press Generate the moment the last picture is
+  // done to the back of its queue (each picture then took ~3x as long). NovelAI
+  // support said a gap of 3–10 s between generations is fine, so every gap is a
+  // fresh random number in [min, max], counted from the moment the previous
+  // picture finished. Applies to 바로 생성 and 대기열 alike, including the jump
+  // to the next queue item.
+  const GAP_FLOOR_SECONDS = 3;
+  const GAP_CEIL_SECONDS = 120;
+  const GAP_DEFAULT = { min: 3, max: 10 };
+  function normalizeGap(min, max) {
+    const clamp = (v, fallback) => {
+      const n = Number.parseFloat(v);
+      const x = Number.isFinite(n) ? n : fallback;
+      return Math.round(Math.min(GAP_CEIL_SECONDS, Math.max(GAP_FLOOR_SECONDS, x)) * 10) / 10;
+    };
+    const lo = clamp(min, GAP_DEFAULT.min);
+    const hi = clamp(max, GAP_DEFAULT.max);
+    return lo <= hi ? { min: lo, max: hi } : { min: hi, max: lo };
+  }
+  async function readGapSetting() {
+    const { intervalMin, intervalMax } = await storageGet("sync", ["intervalMin", "intervalMax"]);
+    return normalizeGap(intervalMin ?? GAP_DEFAULT.min, intervalMax ?? GAP_DEFAULT.max);
+  }
+  function pickGapSeconds({ min, max }) {
+    return Math.round((min + Math.random() * (max - min)) * 10) / 10;
+  }
+  // when the last picture finished (Generate button usable again); 0 = none yet
+  let lastGenerationDoneAt = 0;
 
   // ---------------------------------------------------------------------------
   // diagnostic log
@@ -371,7 +403,7 @@
       })),
       queueItemsSaved: safe(() => queueState.items.length),
       settings: safe(() => ({
-        interval: ui.intervalInput?.value,
+        interval: `${ui.intervalMinInput?.value}~${ui.intervalMaxInput?.value}`,
         count: ui.countInput?.value,
         folder: ui.folderInput?.value,
         autoSave: ui.autoSaveToggle?.checked,
@@ -3615,14 +3647,18 @@
 
   async function scheduleNextAutoClick({ afterExistingGeneration = false } = {}) {
     const token = autoRun.token;
-    const { intervalTime = 3 } = await storageGet("sync", ["intervalTime"]);
-    const intervalSeconds = Math.max(0.1, Number.parseFloat(intervalTime) || 3);
+    const gap = await readGapSetting();
+    const intervalSeconds = pickGapSeconds(gap);
     if (!autoRun.active || token !== autoRun.token) {
       return;
     }
     if (autoRun.timeoutId) {
       clearTimeout(autoRun.timeoutId);
     }
+    // counted from when the last picture finished, so saving it is part of the gap
+    const since = lastGenerationDoneAt ? Date.now() - lastGenerationDoneAt : 0;
+    const waitMs = Math.max(0, intervalSeconds * 1000 - since);
+    logEvent("info", `다음 생성까지 ${intervalSeconds}초 쉬기 (설정 ${gap.min}~${gap.max}초)`);
     if (afterExistingGeneration && !queueRun.active) {
       setStatus(`기존 생성 완료. ${intervalSeconds}초 후 시작해요.`, "ok");
     }
@@ -3635,7 +3671,30 @@
       if (!result.ok && !result.cancelled) {
         await stopAutoGenerate({ playAudio: true });
       }
-    }, intervalSeconds * 1000);
+    }, waitMs);
+  }
+
+  // Before the first press of a run (or of the next queue item): if a picture
+  // finished only a moment ago, wait out the rest of a gap. Typing the next
+  // item's prompts already took a few seconds and counts toward it.
+  async function waitGapBeforeFirstClick(stillWanted) {
+    if (!lastGenerationDoneAt) {
+      return true;
+    }
+    const gap = await readGapSetting();
+    const seconds = pickGapSeconds(gap);
+    const until = lastGenerationDoneAt + seconds * 1000;
+    if (Date.now() >= until) {
+      return true;
+    }
+    logEvent("info", `다음 생성까지 ${seconds}초 쉬기 (항목 시작 · 설정 ${gap.min}~${gap.max}초)`);
+    while (Date.now() < until) {
+      if (!stillWanted()) {
+        return false;
+      }
+      await delay(Math.min(250, until - Date.now()));
+    }
+    return stillWanted();
   }
 
   async function handleAutoProgress() {
@@ -3647,6 +3706,7 @@
     if (!button || button.disabled) {
       return;
     }
+    lastGenerationDoneAt = Date.now();
     if (autoRun.waitingForExistingGeneration) {
       autoRun.waitingForExistingGeneration = false;
       renderControls();
@@ -3854,6 +3914,12 @@
       return { ok: true, delayed: true };
     }
 
+    if (!(await waitGapBeforeFirstClick(stillWanted))) {
+      if (autoRun.active && startToken === autoRun.token) {
+        await finalizeStop({ playAudio: false, quiet: true });
+      }
+      return cancelled();
+    }
     const result = await clickForAutoRun();
     if (!result.ok && !result.cancelled) {
       await stopAutoGenerate({ playAudio: true, quiet: true });
@@ -6710,7 +6776,8 @@
   async function loadSettings() {
     const settings = await storageGet("sync", SYNC_KEYS);
     const {
-      intervalTime = 3,
+      intervalMin,
+      intervalMax,
       gcount = "",
       singleSaveName = "",
       saveFolder = "NovelAI",
@@ -6751,8 +6818,14 @@
       ui.autoBackupToggle.checked = autoBackupEnabled !== false;
     }
     backgroundKeepAliveEnabled = keepAliveSetting !== false;
-    if (ui.intervalInput) {
-      ui.intervalInput.value = String(intervalTime);
+    {
+      const gap = normalizeGap(intervalMin ?? GAP_DEFAULT.min, intervalMax ?? GAP_DEFAULT.max);
+      if (ui.intervalMinInput) ui.intervalMinInput.value = String(gap.min);
+      if (ui.intervalMaxInput) ui.intervalMaxInput.value = String(gap.max);
+      // 1.20.1 replaced the single fixed 간격 (often 0.1–3 s) with a 3–10 s range
+      if (intervalMin === undefined || intervalMax === undefined) {
+        await storageSet("sync", { intervalMin: gap.min, intervalMax: gap.max });
+      }
     }
     if (ui.countInput) {
       ui.countInput.value = gcount === 0 || gcount === "" ? "" : String(gcount);
@@ -6796,11 +6869,9 @@
   }
 
   function saveSingleSettings() {
-    const intervalTime = Math.max(0.1, Number.parseFloat(ui.intervalInput?.value) || 3);
     const gcountRaw = Number.parseInt(ui.countInput?.value, 10);
     const gcount = Number.isFinite(gcountRaw) && gcountRaw > 0 ? gcountRaw : "";
     void storageSet("sync", {
-      intervalTime,
       gcount: gcount === "" ? "" : gcount,
       singleSaveName: (ui.saveNameInput?.value || "").trim(),
       saveFolder: (ui.folderInput?.value || "").trim(),
@@ -9951,10 +10022,6 @@
                       <span class="ias-count-wrap"><input class="ias-input ias-count ias-num" id="ias-count" type="number" min="1" step="1" placeholder="20"><span class="ias-unit">장</span></span>
                     </div>
                   </div>
-                  <div class="ias-form-row">
-                    <label for="ias-interval">간격</label>
-                    <div class="ias-inline"><input class="ias-input ias-interval ias-num" id="ias-interval" type="number" min="0.1" step="0.1" placeholder="3"><span class="ias-unit">초</span></div>
-                  </div>
                 </div>
                 <div class="ias-path-line ias-auto-path" title="이렇게 저장돼요"></div>
 
@@ -10101,6 +10168,10 @@
 
                 <div class="ias-form-title">생성</div>
                 <div class="ias-form-group">
+                  <div class="ias-form-row">
+                    <label for="ias-interval-min">생성 사이 쉬는 시간<small>매번 이 사이에서 아무 초나 골라요 · 바로 생성·대기열 모두 · 3초 이상</small></label>
+                    <div class="ias-inline"><input class="ias-input ias-interval-min ias-num" id="ias-interval-min" type="number" min="3" max="120" step="0.5" placeholder="3" aria-label="최소 초"><span class="ias-unit">~</span><input class="ias-input ias-interval-max ias-num" type="number" min="3" max="120" step="0.5" placeholder="10" aria-label="최대 초"><span class="ias-unit">초</span></div>
+                  </div>
                   <div class="ias-form-row">
                     <label for="ias-notify">끝나면 알림음</label>
                     <label class="ias-switch"><input class="ias-notify" id="ias-notify" type="checkbox"><span class="ias-slider"></span></label>
@@ -10384,7 +10455,14 @@
       void importFullBackupFromFile(file);
     });
 
-    ui.intervalInput.addEventListener("change", saveSingleSettings);
+    const saveGap = () => {
+      const gap = normalizeGap(ui.intervalMinInput.value, ui.intervalMaxInput.value);
+      ui.intervalMinInput.value = String(gap.min);
+      ui.intervalMaxInput.value = String(gap.max);
+      void storageSet("sync", { intervalMin: gap.min, intervalMax: gap.max });
+    };
+    ui.intervalMinInput.addEventListener("change", saveGap);
+    ui.intervalMaxInput.addEventListener("change", saveGap);
     ui.countInput.addEventListener("change", saveSingleSettings);
     ui.saveNameInput.addEventListener("change", saveSingleSettings);
     [ui.autoBaseInput, ui.autoBaseNegInput, ui.autoCharInput, ui.autoCharNegInput].forEach((el) => {
@@ -10555,7 +10633,8 @@
       memoList: panelShadow.querySelector(".ias-memo-list"),
       folderInput: panelShadow.querySelector(".ias-folder"),
       countInput: panelShadow.querySelector(".ias-count"),
-      intervalInput: panelShadow.querySelector(".ias-interval"),
+      intervalMinInput: panelShadow.querySelector(".ias-interval-min"),
+      intervalMaxInput: panelShadow.querySelector(".ias-interval-max"),
       countModeButtons: Array.from(panelShadow.querySelectorAll("[data-count-mode]")),
       countWrap: panelShadow.querySelector(".ias-count-wrap"),
       promptModeButtons: Array.from(panelShadow.querySelectorAll("[data-prompt-mode]")),
