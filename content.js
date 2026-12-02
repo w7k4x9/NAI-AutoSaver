@@ -97,6 +97,9 @@
     "intervalTime",
     "intervalMin",
     "intervalMax",
+    "restEnabled",
+    "restEveryHours",
+    "restMinutes",
     "gcount",
     "singleSaveName",
     "saveFolder",
@@ -236,6 +239,57 @@
   }
   // when the last picture finished (Generate button usable again); 0 = none yet
   let lastGenerationDoneAt = 0;
+
+  // --- 오래 돌리면 쉬기 -------------------------------------------------------
+  // After every N hours of running, one long break (M minutes) instead of the
+  // usual short gap. The clock starts with each run (바로 생성 or the whole
+  // queue, not each queue item) and starts again after every break.
+  const REST_DEFAULT = { enabled: true, hours: 2, minutes: 10 };
+  function normalizeRest(enabled, hours, minutes) {
+    const num = (v, fallback, lo, hi, step) => {
+      const n = Number.parseFloat(v);
+      const x = Number.isFinite(n) ? n : fallback;
+      return Math.round(Math.min(hi, Math.max(lo, x)) / step) * step;
+    };
+    return {
+      enabled: enabled !== false,
+      hours: num(hours, REST_DEFAULT.hours, 0.5, 24, 0.5),
+      minutes: num(minutes, REST_DEFAULT.minutes, 1, 180, 1),
+    };
+  }
+  async function readRestSetting() {
+    const { restEnabled, restEveryHours, restMinutes } = await storageGet("sync", ["restEnabled", "restEveryHours", "restMinutes"]);
+    return normalizeRest(restEnabled, restEveryHours ?? REST_DEFAULT.hours, restMinutes ?? REST_DEFAULT.minutes);
+  }
+  // start of the current stretch of work; 0 = not running yet
+  let workStartedAt = 0;
+  function resetRestClock() {
+    workStartedAt = 0;
+  }
+  // ms of break due before the next press (0 = none). Deciding on a break
+  // restarts the clock from the moment the break ends.
+  async function takeRestIfDue() {
+    const rest = await readRestSetting();
+    const now = Date.now();
+    if (!workStartedAt) {
+      workStartedAt = now;
+    }
+    if (!rest.enabled || now - workStartedAt < rest.hours * 3600 * 1000) {
+      return 0;
+    }
+    const restMs = rest.minutes * 60 * 1000;
+    workStartedAt = now + restMs;
+    // the break is not part of how long a picture takes
+    if (etaTracker.lastCompleteTs) {
+      etaTracker.lastCompleteTs += restMs;
+    }
+    const back = new Date(now + restMs);
+    const hhmm = `${String(back.getHours()).padStart(2, "0")}:${String(back.getMinutes()).padStart(2, "0")}`;
+    const ranFor = `${rest.hours}시간`;
+    noteProgress(`${ranFor} 돌려서 ${rest.minutes}분 쉬어요 · ${hhmm}에 다시 시작`);
+    setStatus(`${ranFor} 돌려서 ${rest.minutes}분 쉬어요. ${hhmm}에 알아서 다시 시작해요.`, "ok");
+    return restMs;
+  }
 
   // ---------------------------------------------------------------------------
   // diagnostic log
@@ -3657,8 +3711,12 @@
     }
     // counted from when the last picture finished, so saving it is part of the gap
     const since = lastGenerationDoneAt ? Date.now() - lastGenerationDoneAt : 0;
-    const waitMs = Math.max(0, intervalSeconds * 1000 - since);
-    logEvent("info", `다음 생성까지 ${intervalSeconds}초 쉬기 (설정 ${gap.min}~${gap.max}초)`);
+    const restMs = await takeRestIfDue();
+    if (!autoRun.active || token !== autoRun.token) {
+      return;
+    }
+    const waitMs = restMs || Math.max(0, intervalSeconds * 1000 - since);
+    if (!restMs) logEvent("info", `다음 생성까지 ${intervalSeconds}초 쉬기 (설정 ${gap.min}~${gap.max}초)`);
     if (afterExistingGeneration && !queueRun.active) {
       setStatus(`기존 생성 완료. ${intervalSeconds}초 후 시작해요.`, "ok");
     }
@@ -3678,12 +3736,13 @@
   // finished only a moment ago, wait out the rest of a gap. Typing the next
   // item's prompts already took a few seconds and counts toward it.
   async function waitGapBeforeFirstClick(stillWanted) {
-    if (!lastGenerationDoneAt) {
+    const restMs = await takeRestIfDue();
+    if (!lastGenerationDoneAt && !restMs) {
       return true;
     }
     const gap = await readGapSetting();
     const seconds = pickGapSeconds(gap);
-    const until = lastGenerationDoneAt + seconds * 1000;
+    const until = restMs ? Date.now() + restMs : lastGenerationDoneAt + seconds * 1000;
     if (Date.now() >= until) {
       return true;
     }
@@ -3878,6 +3937,7 @@
     // tracker spans all items, so startQueueRun owns the reset instead.
     if (!queueRun.active) {
       resetEtaTracker();
+      resetRestClock();
     }
     autoRun.active = true;
     syncBackgroundKeepAlive();
@@ -4314,6 +4374,7 @@
     }
     if (turns) logEvent("info", `돌아가며 뽑기 · 항목마다 ${turnSize}장씩`);
     resetEtaTracker();
+    resetRestClock();
     renderControls();
     renderQueue();
     // Keep the panel open during the run so the user can see the queue
@@ -6778,6 +6839,9 @@
     const {
       intervalMin,
       intervalMax,
+      restEnabled,
+      restEveryHours,
+      restMinutes,
       gcount = "",
       singleSaveName = "",
       saveFolder = "NovelAI",
@@ -6822,6 +6886,11 @@
       const gap = normalizeGap(intervalMin ?? GAP_DEFAULT.min, intervalMax ?? GAP_DEFAULT.max);
       if (ui.intervalMinInput) ui.intervalMinInput.value = String(gap.min);
       if (ui.intervalMaxInput) ui.intervalMaxInput.value = String(gap.max);
+      const rest = normalizeRest(restEnabled, restEveryHours ?? REST_DEFAULT.hours, restMinutes ?? REST_DEFAULT.minutes);
+      if (ui.restToggle) ui.restToggle.checked = rest.enabled;
+      if (ui.restHoursInput) ui.restHoursInput.value = String(rest.hours);
+      if (ui.restMinutesInput) ui.restMinutesInput.value = String(rest.minutes);
+      syncRestInputs();
       // 1.20.1 replaced the single fixed 간격 (often 0.1–3 s) with a 3–10 s range
       if (intervalMin === undefined || intervalMax === undefined) {
         await storageSet("sync", { intervalMin: gap.min, intervalMax: gap.max });
@@ -6866,6 +6935,14 @@
     if (settings.autoSaveEnabled === undefined) {
       await storageSet("sync", { autoSaveEnabled: true });
     }
+  }
+
+  function syncRestInputs() {
+    const on = Boolean(ui.restToggle?.checked);
+    if (ui.restHoursInput) ui.restHoursInput.disabled = !on;
+    if (ui.restMinutesInput) ui.restMinutesInput.disabled = !on;
+    const row = ui.restHoursInput?.closest(".ias-rest-row");
+    if (row) row.style.opacity = on ? "" : "0.45";
   }
 
   function saveSingleSettings() {
@@ -10173,6 +10250,14 @@
                     <div class="ias-inline"><input class="ias-input ias-interval-min ias-num" id="ias-interval-min" type="number" min="3" max="120" step="0.5" placeholder="3" aria-label="최소 초"><span class="ias-unit">~</span><input class="ias-input ias-interval-max ias-num" type="number" min="3" max="120" step="0.5" placeholder="10" aria-label="최대 초"><span class="ias-unit">초</span></div>
                   </div>
                   <div class="ias-form-row">
+                    <label for="ias-rest">오래 돌리면 한 번씩 길게 쉬기<small>쉬고 나면 알아서 이어서 생성해요</small></label>
+                    <label class="ias-switch"><input class="ias-rest" id="ias-rest" type="checkbox"><span class="ias-slider"></span></label>
+                  </div>
+                  <div class="ias-form-row ias-rest-row">
+                    <label for="ias-rest-hours">쉬는 주기<small>생성을 시작한 뒤 · 쉬고 난 뒤부터 다시 세요</small></label>
+                    <div class="ias-inline"><input class="ias-input ias-rest-hours ias-num" id="ias-rest-hours" type="number" min="0.5" max="24" step="0.5" placeholder="2" aria-label="몇 시간마다"><span class="ias-unit">시간마다</span><input class="ias-input ias-rest-minutes ias-num" type="number" min="1" max="180" step="1" placeholder="10" aria-label="몇 분 쉴지"><span class="ias-unit">분</span></div>
+                  </div>
+                  <div class="ias-form-row">
                     <label for="ias-notify">끝나면 알림음</label>
                     <label class="ias-switch"><input class="ias-notify" id="ias-notify" type="checkbox"><span class="ias-slider"></span></label>
                   </div>
@@ -10461,6 +10546,16 @@
       ui.intervalMaxInput.value = String(gap.max);
       void storageSet("sync", { intervalMin: gap.min, intervalMax: gap.max });
     };
+    const saveRest = () => {
+      const rest = normalizeRest(ui.restToggle.checked, ui.restHoursInput.value, ui.restMinutesInput.value);
+      ui.restHoursInput.value = String(rest.hours);
+      ui.restMinutesInput.value = String(rest.minutes);
+      syncRestInputs();
+      void storageSet("sync", { restEnabled: rest.enabled, restEveryHours: rest.hours, restMinutes: rest.minutes });
+    };
+    ui.restToggle.addEventListener("change", saveRest);
+    ui.restHoursInput.addEventListener("change", saveRest);
+    ui.restMinutesInput.addEventListener("change", saveRest);
     ui.intervalMinInput.addEventListener("change", saveGap);
     ui.intervalMaxInput.addEventListener("change", saveGap);
     ui.countInput.addEventListener("change", saveSingleSettings);
@@ -10634,6 +10729,9 @@
       folderInput: panelShadow.querySelector(".ias-folder"),
       countInput: panelShadow.querySelector(".ias-count"),
       intervalMinInput: panelShadow.querySelector(".ias-interval-min"),
+      restToggle: panelShadow.querySelector(".ias-rest"),
+      restHoursInput: panelShadow.querySelector(".ias-rest-hours"),
+      restMinutesInput: panelShadow.querySelector(".ias-rest-minutes"),
       intervalMaxInput: panelShadow.querySelector(".ias-interval-max"),
       countModeButtons: Array.from(panelShadow.querySelectorAll("[data-count-mode]")),
       countWrap: panelShadow.querySelector(".ias-count-wrap"),
