@@ -253,7 +253,7 @@
       box.append(connRow({
         iconName: "folder", title: `${state.root.name} 폴더`,
         meta: `<i class="dot"></i>${state.entries.length.toLocaleString("ko-KR")}장`,
-        sub: state.pendingGone?.length ? `폴더에 없는 그림 ${state.pendingGone.length.toLocaleString("ko-KR")}장 · ↻로 정리` : null,
+        sub: state.syncNote || (state.pendingGone?.length ? `폴더에 없는 그림 ${state.pendingGone.length.toLocaleString("ko-KR")}장 · ↻로 정리` : null),
         extra: el("button", { class: "conn-act", type: "button", title: "폴더와 맞추기 (새 그림 넣고, 없어진 그림 빼기)", "aria-label": "폴더와 맞추기", html: icon("refresh", 14), onclick: () => void syncFolder({ quiet: false }) }),
       }));
       return;
@@ -2451,13 +2451,14 @@
     const sigs = new Set(state.entries.filter((e) => e.bytes).map((e) => pictureSig(e.name, e.bytes)));
     const names = new Set(state.entries.filter((e) => !relSegments(e).includes(CULL_FOLDER)).map((e) => LibDB.stripCounter(e.name).trim().toLowerCase()));
     let added = 0;
-    for (const { item, key, size } of items) {
+    for (const { item, key } of items) {
       const name = key.split("/").pop().replace(/\.(png|webp)$/i, "");
-      if (sigs.has(pictureSig(name, size))) continue;
-      const bare = name.replace(/\s*\(\d+\)$/, "");
-      if (bare !== name && sigs.has(pictureSig(bare, size))) continue;
       try {
         const file = await item.handle.getFile();
+        const size = file.size;
+        if (sigs.has(pictureSig(name, size))) continue;
+        const bare = name.replace(/\s*\(\d+\)$/, "");
+        if (bare !== name && sigs.has(pictureSig(bare, size))) continue;
         const bytes = new Uint8Array(await file.arrayBuffer());
         const path = `${state.root.name}/${key}`;
         const entry = await LibDB.buildEntry({ path, bytes, savedAt: file.lastModified || Date.now(), source: "folder" });
@@ -3477,8 +3478,17 @@
     try {
       let handle = state.root;
       if (handle) {
+        // a folder that does not even answer whether it is allowed is broken:
+        // pick it again (one more click, since the picker needs a fresh one)
+        if ((await LibDB.within(handle.queryPermission({ mode: "read" }), HANDLE_WAIT)) === LibDB.TIMED_OUT) {
+          forgetBrokenFolder();
+          renderFolderBox();
+          toast("연결해 둔 폴더가 대답을 안 해요. 한 번 더 눌러서 NovelAI 폴더를 골라 주세요.", "warn");
+          return false;
+        }
+        // Chrome offers 「방문할 때마다 허용」 here: then it is not asked again
         const perm = await handle.requestPermission({ mode: "read" });
-        if (perm !== "granted") return;
+        if (perm !== "granted") return false;
       } else {
         handle = await window.showDirectoryPicker({ id: "nai-autosaver-library", mode: "read", startIn: "downloads" });
         // remembered for next time; a save that hangs does not keep this one from working
@@ -3501,14 +3511,24 @@
   // from an earlier Chrome can come back like that), and with it the whole
   // 보관함; 1.19.6 showed the pictures but kept counting the wait.
   const HANDLE_WAIT = 4000;
+  // 1.20.4: reading the saved folder can simply be slow — the page reads the
+  // whole picture list (40,000+ with thumbnails) from the same database at the
+  // same moment. Until 1.20.3 a read slower than 4 s counted as a broken
+  // folder and was thrown away, so a big library asked to pick the folder
+  // again on every opening (and a re-picked folder can never get Chrome's
+  // 「방문할 때마다 허용」). Now the read gets a long time, and a slow answer
+  // to the permission question keeps the folder: 「다시 허락하기」 asks
+  // about that same folder, and only a folder that still does not answer
+  // there is picked again.
+  const ROOT_READ_WAIT = 60000;
   async function restoreFolder() {
     try {
-      const handle = await LibDB.getKvWithin("root", HANDLE_WAIT);
+      const handle = await LibDB.getKvWithin("root", ROOT_READ_WAIT);
       if (handle === LibDB.TIMED_OUT) return forgetBrokenFolder();
       if (!handle) return;
-      const perm = await LibDB.within(handle.queryPermission({ mode: "read" }), HANDLE_WAIT);
-      if (perm === LibDB.TIMED_OUT) return forgetBrokenFolder();
       state.root = handle;
+      const perm = await LibDB.within(handle.queryPermission({ mode: "read" }), HANDLE_WAIT);
+      if (perm === LibDB.TIMED_OUT) console.warn("보관함 · 폴더 권한 확인이 늦어요: 「다시 허락하기」로 같은 폴더를 다시 물어봐요");
       state.rootPerm = perm === "granted" ? "granted" : "prompt";
     } catch (error) {
       state.root = null;
@@ -3521,7 +3541,7 @@
     state.root = null;
     state.rootBroken = true;
     console.warn("보관함 · 연결해 둔 폴더가 대답을 안 해서 다시 연결을 부탁해요");
-    void LibDB.within(LibDB.delKv("root").catch(() => {}), HANDLE_WAIT);
+    // kept in the database: a new pick replaces it, and a slow read is not lost
   }
 
   // `unreadable` (a Set) collects folders that could not be read (in use,
@@ -3683,6 +3703,15 @@
         known.add(key);
         if (covered(e, rel) && !found.has(key)) gone.push(e);
       }
+      // _셀렉 first: a picture that lives only there (moved there, deleted,
+      // restored) comes back before the slow checks below
+      const cullFresh = [...found.entries()].filter(([key]) => !known.has(key) && key.split("/").includes(CULL_FOLDER)).map(([key, item]) => ({ key, item }));
+      state.syncNote = cullFresh.length ? `${CULL_FOLDER} 폴더 확인 중… ${cullFresh.length.toLocaleString("ko-KR")}장` : "폴더와 맞추는 중…";
+      renderFolderBox();
+      let back = await importCulled(cullFresh);
+      if (back) render();
+      state.syncNote = "폴더와 맞추는 중…";
+      renderFolderBox();
       // Same name + size showing up elsewhere = the file was moved: follow it.
       const goneBySig = new Map();
       for (const e of gone) if (e.bytes) goneBySig.set(pictureSig(e.name, e.bytes), e);
@@ -3778,8 +3807,9 @@
         saveCull();
         render();
       }
-      const back = await importCulled(culled);
-      if (back) render();
+      const late = await importCulled(culled);
+      if (late) render();
+      back += late;
       const parts = [];
       if (back) parts.push(`${CULL_FOLDER} 폴더의 ${back.toLocaleString("ko-KR")}장 다시 넣음`);
       if (moved) parts.push(`옮겨진 ${moved}장 따라감`);
@@ -3790,8 +3820,13 @@
       if (rest.length) await scanFolder({ quiet: true }); // new files: the usual import (with progress)
     } catch (error) {
       console.warn("폴더 맞추기 실패:", error); // permission gone, folder unplugged, …: try again next time
+      if (!quiet) toast(`폴더와 맞추다가 멈췄어요: ${error?.message || error}`, "warn");
     } finally {
       syncing = false;
+      if (state.syncNote) {
+        state.syncNote = null;
+        renderFolderBox();
+      }
     }
   }
   async function importNew(items) {
@@ -5010,9 +5045,11 @@
     // Each part on its own (see 「boot」 above); nothing here waits for them.
     boot.at = performance.now();
     const parts = {
-      entries: track("entries", loadEntries),
-      cull: track("cull", loadCull),
+      // the small reads first: IndexedDB answers in the order asked, and the
+      // picture list (tens of thousands with thumbnails) takes a while
       root: track("root", restoreFolder),
+      cull: track("cull", loadCull),
+      entries: track("entries", loadEntries),
       notion: track("notion", loadNotion),
       combos: track("combos", loadComboNames),
       aes: track("aes", loadAes),
