@@ -238,6 +238,10 @@ body[data-selbar] .gallery { padding-bottom: 54px; }
 .bd-cell[data-state="none"] { background: transparent; box-shadow: inset 0 0 0 1px var(--border); opacity: 0.4; cursor: default; }
 .bd-cell[data-state="todo"] { background: var(--elev2); }
 .bd-cell[data-state="doing"] { background: var(--accent-ring); }
+/* 다 보고 고른 게 없는 칸 (전부 탈락 · B컷뿐): 기다리는 칸(파랑)과 헷갈리지 않게 회색 빗금 */
+.bd-cell[data-state="skip"] { background: repeating-linear-gradient(135deg, var(--elev2) 0 6px, transparent 6px 12px); box-shadow: inset 0 0 0 1px var(--border); }
+.bd-cell[data-state="skip"] .bd-badge { display: flex; flex-direction: column; gap: 1px; padding: 3px 7px; border-radius: 8px; background: var(--elev); color: var(--text2); font-weight: 600; box-shadow: 0 0 0 1px var(--border); }
+.bd-cell[data-state="skip"] .bd-badge small { font-size: 10.5px; font-weight: 500; opacity: 0.75; }
 .bd-cell:hover:not([data-state="none"]) { box-shadow: inset 0 0 0 2px var(--accent-fill); }
 .bd-cell img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .bd-badge { position: relative; font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: center; padding: 0 4px; }

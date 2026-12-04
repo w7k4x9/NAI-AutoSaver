@@ -1253,18 +1253,23 @@
           const picked = list.filter((e) => cullOf(e.id).label === "pick");
           // done: a 채택 and nothing 미분류. A 채택 with 미분류 still waiting
           // (new takes, or the rest never compared) is not done yet.
-          const st = picked.length && !counts.none ? "done" : counts.none === list.length ? "todo" : "doing";
-          if (st === "done") done += 1;
+          // skip: looked at and nothing kept (전부 탈락 / B컷뿐), not to be
+          // mistaken for a 칸 still waiting: no 미분류 left either
+          const st = !counts.none ? (picked.length ? "done" : "skip") : counts.none === list.length ? "todo" : "doing";
+          if (st === "done" || st === "skip") done += 1;
           const cover = picked[0] || null;
           const url = cover ? thumbUrl(cover) : "";
           const ids = list.map((e) => e.id).join("\n");
           const dim = state.boardMatch && !list.some(state.boardMatch);
           const cell = el("button", { type: "button", class: "bd-cell", "data-state": st, "data-dim": dim ? "1" : null, "data-board-group": groupKeyOf(list[0]), "data-ids": ids, "data-char": charName, "data-bg": bg, "data-emo": emo, title: `${groupKeyOf(list[0])} · ${list.length}장 · 오른쪽 클릭: 칸 관리` });
           if (url) cell.append(el("img", { src: url, alt: "", loading: "lazy", draggable: "false" }));
-          const text = st === "done"
+          const text = st === "skip"
+            ? `${counts.hold ? "채택 없음" : "전부 탈락"}<small>${list.length}장</small>`
+            : st === "done"
             ? (picked.length > 1 ? `채택 ${picked.length}` : "")
             : st === "doing" ? (picked.length ? `${NONE_LABEL} ${counts.none} 남음` : `${NONE_LABEL} ${counts.none} / ${list.length}`) : `${list.length}장`;
           if (st === "doing" && picked.length) cell.dataset.cover = "1";
+          if (st === "skip") cell.title = `${groupKeyOf(list[0])} · ${list.length}장 · ${counts.hold ? `채택 없이 B컷 ${counts.hold} · 탈락 ${counts.reject}` : "전부 탈락"} · 오른쪽 클릭: 칸 관리`;
           cell.append(el("span", { class: "bd-badge", html: st === "done" ? `${icon("check", 12)}${text ? `<b>${text}</b>` : ""}` : text }));
           table.append(cell);
         }
@@ -3009,7 +3014,9 @@
   }
   // Done = a 채택 (the 기준) and no 미분류 left to hold up against it. New takes
   // saved into a 칸 after its 채택 make it a 칸 to do again.
-  const groupDone = (ids) => ids.some((id) => cullOf(id).label === "pick") && !ids.some((id) => !cullOf(id).label);
+  // A 칸 with nothing 미분류 but no 채택 either (전부 탈락) was looked at too:
+  // done, so ] does not keep coming back to it.
+  const groupDone = (ids) => ids.length > 0 && !ids.some((id) => !cullOf(id).label);
   // The next group without a 채택 (the one after it when every group is done).
   function nextGroup(step) {
     const seq = groupSequence().filter((g) => g.ids.length > 1);
