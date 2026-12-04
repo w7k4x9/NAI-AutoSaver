@@ -1553,6 +1553,7 @@
           if (cullNotReady()) return;
           const list = state.pendingGone || [];
           state.pendingGone = null;
+          await rememberGone(list);
           for (const e of list) await forget(e);
           saveCull();
           render();
@@ -2383,6 +2384,101 @@
     state.sel = state.sel.filter((id) => id !== entry.id);
   }
   const onDisk = (list) => list.filter((e) => e.source !== "dropped");
+
+  // ---- 지웠다가 되살린 그림: a file that left the folder takes its 셀렉,
+  // 배경·표정 and date into a small record (by name + size). When the same
+  // file shows up again (휴지통에서 복원, 다시 붙여넣기) it gets them back
+  // instead of coming back as a bare 미분류.
+  const GRAVE_KV = "cullGraves";
+  const GRAVE_MAX = 30000;
+  let gravesCache = null;
+  async function loadGraves() {
+    if (gravesCache) return gravesCache;
+    let saved = null;
+    try {
+      saved = await LibDB.getKv(GRAVE_KV);
+    } catch (error) {
+      void error;
+    }
+    gravesCache = new Map(saved && typeof saved === "object" ? Object.entries(saved) : []);
+    return gravesCache;
+  }
+  async function rememberGone(list) {
+    const graves = await loadGraves();
+    const now = Date.now();
+    let changed = false;
+    for (const e of list) {
+      if (!e.bytes) continue;
+      const label = cullOf(e.id).label || null;
+      if (!label && !e.axes) continue; // nothing to give back
+      const sig = pictureSig(e.name, e.bytes);
+      graves.delete(sig); // newest last
+      graves.set(sig, { label, axes: e.axes || null, savedAt: e.savedAt || null, at: now });
+      changed = true;
+    }
+    if (!changed) return;
+    while (graves.size > GRAVE_MAX) graves.delete(graves.keys().next().value);
+    await LibDB.setKv(GRAVE_KV, Object.fromEntries(graves)).catch(() => {});
+  }
+  // Gives a newly read entry what it had before it left; the record is used up.
+  async function reviveFromGrave(entry) {
+    if (!entry?.bytes) return null;
+    const graves = await loadGraves();
+    const sig = pictureSig(entry.name, entry.bytes);
+    const g = graves.get(sig);
+    if (!g) return null;
+    graves.delete(sig);
+    clearTimeout(reviveFromGrave.t);
+    reviveFromGrave.t = setTimeout(() => { void LibDB.setKv(GRAVE_KV, Object.fromEntries(graves)).catch(() => {}); }, 500);
+    if (g.axes && !entry.axes) entry.axes = g.axes;
+    if (g.savedAt) {
+      entry.savedAt = g.savedAt;
+      entry.date = LibDB.dateKey(g.savedAt);
+    }
+    if (g.label && !cullOf(entry.id).label) state.cull.set(entry.id, { label: g.label });
+    return g;
+  }
+  // _셀렉/<라벨>/… folder name → 셀렉 label
+  const CULL_DIR_LABEL = { 채택: "pick", B컷: "hold", 보류: "hold", 탈락: "reject" };
+  // Files in _셀렉 the library does not know. A copy made by 「폴더로 나눠
+  // 저장 › 복사」 (same name + size as a picture already here, Chrome's " (1)"
+  // on a second copy, or a metadata-free copy of a known name) stays out. Any
+  // other file there is a picture that lives only there — moved there by
+  // 「이동」, then deleted and restored, say — and comes back in with the
+  // label of the folder it sits in.
+  async function importCulled(items) {
+    if (!items.length) return 0;
+    const sigs = new Set(state.entries.filter((e) => e.bytes).map((e) => pictureSig(e.name, e.bytes)));
+    const names = new Set(state.entries.filter((e) => !relSegments(e).includes(CULL_FOLDER)).map((e) => LibDB.stripCounter(e.name).trim().toLowerCase()));
+    let added = 0;
+    for (const { item, key, size } of items) {
+      const name = key.split("/").pop().replace(/\.(png|webp)$/i, "");
+      if (sigs.has(pictureSig(name, size))) continue;
+      const bare = name.replace(/\s*\(\d+\)$/, "");
+      if (bare !== name && sigs.has(pictureSig(bare, size))) continue;
+      try {
+        const file = await item.handle.getFile();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const path = `${state.root.name}/${key}`;
+        const entry = await LibDB.buildEntry({ path, bytes, savedAt: file.lastModified || Date.now(), source: "folder" });
+        const graves = await loadGraves();
+        const hasGrave = graves.has(pictureSig(entry.name, entry.bytes));
+        if (!hasGrave && !entry.hasMeta && names.has(LibDB.stripCounter(name).trim().toLowerCase())) continue;
+        await reviveFromGrave(entry);
+        const parts = key.split("/");
+        const label = CULL_DIR_LABEL[parts[parts.indexOf(CULL_FOLDER) + 1]];
+        if (label && !cullOf(entry.id).label) state.cull.set(entry.id, { label });
+        await LibDB.put(entry);
+        upsert(entry);
+        sigs.add(pictureSig(entry.name, entry.bytes));
+        added += 1;
+      } catch (error) {
+        void error; // gone again, still being written, …
+      }
+    }
+    if (added) saveCull();
+    return added;
+  }
 
   async function trashEntries(list) {
     if (cullNotReady()) return;
@@ -3479,6 +3575,7 @@
             path: item.path, bytes, savedAt: file.lastModified || Date.now(),
             source: item.path.includes("/_메타없음/") ? "clean" : "folder",
           });
+          if (await reviveFromGrave(entry)) saveCull();
           await LibDB.put(entry);
           upsert(entry);
           state.scan.added += 1;
@@ -3613,6 +3710,7 @@
       const fresh = [...found.entries()].filter(([key]) => !known.has(key));
       let moved = 0;
       const rest = [];
+      const culled = []; // new in _셀렉: a copy, or a picture that lives only there
       for (const [key, item] of fresh) {
         const name = key.split("/").pop().replace(/\.(png|webp)$/i, "");
         let size = -1;
@@ -3623,8 +3721,10 @@
           gone.splice(gone.indexOf(match), 1);
           await retarget(match, `${state.root.name}/${key}`);
           moved += 1;
-        } else if (!key.split("/").includes(CULL_FOLDER)) {
-          rest.push({ item, key, size }); // new in _셀렉 = a copy, not a new picture
+        } else if (key.split("/").includes(CULL_FOLDER)) {
+          culled.push({ item, key, size });
+        } else {
+          rest.push({ item, key, size });
         }
       }
       // Renamed in 탐색기 (과한웃음 → 잠식): same folder, same size, and the
@@ -3659,6 +3759,7 @@
       // Many files missing at once looks like a drive/folder problem: ask first.
       const coveredCount = files.filter((e) => covered(e, relSegments(e))).length;
       const drop = async () => {
+        await rememberGone(gone);
         for (const e of gone) await forget(e);
         saveCull();
         render();
@@ -3677,7 +3778,10 @@
         saveCull();
         render();
       }
+      const back = await importCulled(culled);
+      if (back) render();
       const parts = [];
+      if (back) parts.push(`${CULL_FOLDER} 폴더의 ${back.toLocaleString("ko-KR")}장 다시 넣음`);
       if (moved) parts.push(`옮겨진 ${moved}장 따라감`);
       if (dropped) parts.push(`폴더에 없는 ${dropped.toLocaleString("ko-KR")}장 뺌`);
       if (parts.length) toast(`폴더에 맞췄어요 · ${parts.join(" · ")}`, "ok");
@@ -3710,6 +3814,7 @@
         if (await LibDB.get(path)) { arrived(path); continue; }
         const bytes = new Uint8Array(await file.arrayBuffer());
         const entry = await LibDB.buildEntry({ path, bytes, savedAt: file.lastModified || Date.now(), source: path.includes("/_메타없음/") ? "clean" : "folder" });
+        if (await reviveFromGrave(entry)) saveCull();
         await LibDB.put(entry);
         arrived(entry.id);
         added += 1;
@@ -3732,7 +3837,16 @@
           for (const r of records || []) {
             const parts = r.relativePathComponents || [];
             const name = parts[parts.length - 1] || "";
-            if (parts.includes(CULL_FOLDER) || parts.includes(TRASH_FOLDER) || parts.some((p) => p.startsWith("."))) continue;
+            if (parts.includes(TRASH_FOLDER) || parts.some((p) => p.startsWith("."))) continue;
+            // _셀렉: copies come and go there too, so nothing is imported on
+            // the spot; a full check sorts copies from pictures that live
+            // only there (e.g. the 채택 folder deleted, then restored)
+            if (parts.includes(CULL_FOLDER)) {
+              if (name.endsWith(".crdownload")) continue;
+              if ((r.type === "disappeared" || r.type === "moved") && (isOwnChange(parts) || isOwnChange(r.relativePathMovedFrom))) continue;
+              full = true;
+              continue;
+            }
             const from = r.relativePathMovedFrom || [];
             const finished = r.type === "moved" && String(from[from.length - 1] || "").endsWith(".crdownload");
             if ((r.type === "appeared" || r.type === "modified" || finished) && r.changedHandle?.kind === "file") {
