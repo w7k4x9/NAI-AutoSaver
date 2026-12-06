@@ -5289,7 +5289,9 @@
     for (const type of ["keydown", "pointerdown", "wheel"]) document.addEventListener(type, () => { lastInput = Date.now(); }, { capture: true, passive: true });
     // Coming back to the page re-checks the folder (at most every 2 minutes);
     // without a folder watcher, a slow check every 5 minutes covers the rest.
-    const sometimes = () => { if (!document.hidden && Date.now() - lastSync > 120000) void syncFolder(); };
+    // A full check walks every file (45,000+): where Chrome watches the folder
+    // (it reports each change) coming back only checks every 30 minutes.
+    const sometimes = () => { if (!document.hidden && Date.now() - lastSync > (folderObserver ? 1800000 : 120000)) void syncFolder(); };
     document.addEventListener("visibilitychange", sometimes);
     window.addEventListener("focus", sometimes);
     setInterval(() => { if (!folderObserver && !document.hidden) void syncFolder(); }, 300000);

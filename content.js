@@ -341,7 +341,8 @@
         last.repeat = (last.repeat || 1) + 1;
         last.t = entry.t;
       }
-      scheduleDiagSave();
+      // a repeat only bumps a counter: written with the next new line (or on leaving)
+      diag.dirty = true;
       return;
     }
     diag.lastKey = key;
@@ -352,20 +353,35 @@
     scheduleDiagSave();
   }
 
+  // The whole log (up to 500 lines) is one chrome.storage value: written at
+  // most every 10 s, not after every line. A running queue logs several lines
+  // per picture, and with the NovelAI page open in several Chrome profiles
+  // the 0.8 s rewrite kept storage busy all the time (1.20.6).
+  const DIAG_SAVE_DELAY = 10000;
+  function writeDiagNow() {
+    if (diag.saveTimer) {
+      clearTimeout(diag.saveTimer);
+      diag.saveTimer = null;
+    }
+    diag.dirty = false;
+    try {
+      chrome.storage.local.set({ [DIAG_LOG_KEY]: diag.entries }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (error) {
+      void error;
+    }
+  }
   function scheduleDiagSave() {
+    diag.dirty = true;
     if (diag.saveTimer) {
       return;
     }
-    diag.saveTimer = setTimeout(() => {
-      diag.saveTimer = null;
-      try {
-        chrome.storage.local.set({ [DIAG_LOG_KEY]: diag.entries }, () => {
-          void chrome.runtime.lastError;
-        });
-      } catch (error) {
-        void error;
-      }
-    }, 800);
+    diag.saveTimer = setTimeout(writeDiagNow, DIAG_SAVE_DELAY);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", () => { if (diag.dirty) writeDiagNow(); });
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden" && diag.dirty) writeDiagNow(); });
   }
 
   async function loadDiagLog() {
