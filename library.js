@@ -2114,7 +2114,6 @@
     const { dialog, body, right: save } = notionDialogShell("폴더로 나눠 저장", { rightLabel: "저장" });
     const scopeIds = new Set((state.shown || []).map((e) => e.id));
     const inScope = (onlyShown) => allEntries().filter((e) => !onlyShown || scopeIds.has(e.id));
-    const countOf = (label, onlyShown) => inScope(onlyShown).filter((e) => cullOf(e.id).label === label).length;
     const boxes = {};
     const labelRows = ["pick", "hold", "reject"].map((label) => {
       const box = el("input", { type: "checkbox", class: "ios-check", id: `cx-${label}`, checked: label !== "reject" });
@@ -2129,22 +2128,68 @@
     const orig = el("input", { type: "radio", name: "cx-file", class: "ios-check", id: "cx-orig", checked: true });
     const clean = el("input", { type: "radio", name: "cx-file", class: "ios-check", id: "cx-clean" });
     const preview = el("p", { class: "sheet-note" });
+    // 1.20.7: what is already in _셀렉 is left alone (see exportStatus)
+    const again = el("input", { type: "checkbox", class: "ios-switch", id: "cx-again", checked: false });
+    const tidy = el("input", { type: "checkbox", class: "ios-switch", id: "cx-tidy", checked: true });
+    const againNote = el("small");
+    const tidyNote = el("small");
+    const againRow = el("label", { class: "ios-row", for: "cx-again" }, [el("span", { class: "grow" }, [document.createTextNode("이미 저장한 그림도 다시 저장"), againNote]), again]);
+    const tidyRow = el("label", { class: "ios-row", for: "cx-tidy" }, [el("span", { class: "grow" }, [document.createTextNode("겹쳐 저장된 사본 정리"), tidyNote]), tidy]);
+    const extraGroup = el("div", { class: "ios-group" }, [againRow, tidyRow]);
+    const extraLabel = el("div", { class: "ios-group-label", text: "이미 있는 것" });
+    const status = el("p", { class: "sheet-note" });
+    let ctx = null;
+    const show = (node, on) => { node.style.display = on ? "" : "none"; };
+    const goes = (st) => (moveMode.checked ? st.kind !== "there" : st.kind === "new" || (again.checked && st.kind === "saved"));
+    const tally = (label) => {
+      const list = inScope(onlyShown.checked).filter((e) => cullOf(e.id).label === label);
+      if (!ctx || !boxes[label].checked) return { all: list.length, go: list.length, saved: 0 }; // 탈락 can be tens of thousands
+      let go = 0;
+      let saved = 0;
+      for (const e of list) {
+        const st = exportStatus(e, byChar.checked, ctx);
+        if (goes(st)) go += 1;
+        if (st.kind === "saved") saved += 1;
+      }
+      return { all: list.length, go, saved };
+    };
     const update = () => {
-      for (const label of ["pick", "hold", "reject"]) body.querySelector(`[data-count="${label}"]`).textContent = `${countOf(label, onlyShown.checked)}장`;
+      const moving = moveMode.checked;
+      let total = 0;
+      let saved = 0;
+      let all = 0;
+      for (const label of ["pick", "hold", "reject"]) {
+        const t = tally(label);
+        body.querySelector(`[data-count="${label}"]`).textContent = ctx && t.go !== t.all ? `${t.all}장 · 새로 ${t.go}장` : `${t.all}장`;
+        if (!boxes[label].checked) continue;
+        total += t.go;
+        saved += t.saved;
+        all += t.all;
+      }
       const label = ["pick", "hold", "reject"].find((l) => boxes[l].checked) || "pick";
       const sample = inScope(onlyShown.checked).find((e) => cullOf(e.id).label === label) || { name: "김춘자_교실 웃음 (3)", char: "김춘자" };
       preview.textContent = `→ 다운로드/${state.saveFolder}/${CULL_FOLDER}/${LABELS[label]}/${byChar.checked ? `${sample.char || "기타"}/` : ""}${sample.name}.${sample.format || "webp"}`;
-      const total = ["pick", "hold", "reject"].filter((l) => boxes[l].checked).reduce((n, l) => n + countOf(l, onlyShown.checked), 0);
-      const moving = moveMode.checked;
       // Moving keeps the file as it is, so the clean-copy choice does not apply.
       clean.disabled = moving;
       if (moving) orig.checked = true;
       clean.closest(".ios-row").dataset.disabled = String(moving);
       intro.textContent = moving
-        ? "원본 파일을 라벨 · 캐릭터별 폴더로 옮겨요. 날짜 폴더에서는 빠지고, 보관함은 새 위치를 따라가요."
-        : "원본은 그대로 두고 복사본을 라벨 · 캐릭터별 폴더에 따로 저장해요.";
-      save.textContent = total ? `${total}장 ${moving ? "옮기기" : "저장"}` : moving ? "옮기기" : "저장";
-      save.disabled = !total;
+        ? "원본 파일을 라벨 · 캐릭터별 폴더로 옮겨요. 날짜 폴더에서는 빠지고, 보관함은 새 위치를 따라가요. 이미 그 폴더에 있는 그림은 그대로 둬요."
+        : "원본은 그대로 두고 복사본을 라벨 · 캐릭터별 폴더에 따로 저장해요. 전에 저장한 그림은 다시 저장하지 않아요.";
+      const showAgain = Boolean(ctx) && !moving && saved > 0;
+      const dupes = ctx?.dupes.length || 0;
+      show(againRow, showAgain);
+      show(tidyRow, dupes > 0);
+      show(extraGroup, showAgain || dupes > 0);
+      show(extraLabel, showAgain || dupes > 0);
+      againNote.textContent = `전에 저장한 ${saved}장 · 켜면 ${CULL_FOLDER}에 있는 같은 이름 파일을 덮어써요`;
+      tidyNote.textContent = `「이름 (1)」처럼 똑같은 사본 ${dupes}장 → ${TRASH_FOLDER}로`;
+      const tidyN = dupes && tidy.checked ? dupes : 0;
+      status.textContent = !ctx ? `${CULL_FOLDER} 폴더에 이미 있는 그림을 확인하는 중…`
+        : !ctx.scan ? (state.root ? `${CULL_FOLDER} 폴더를 읽지 못해서 전에 저장한 기록으로만 걸러요.` : `폴더를 연결하지 않아서 이 보관함에서 저장한 기록으로만 걸러요.`)
+          : all > total ? `${all - total}장은 이미 ${CULL_FOLDER}에 있거나 전에 저장해서 건너뛰어요.` : "";
+      save.textContent = total ? `${total}장 ${moving ? "옮기기" : "저장"}` : tidyN ? "사본 정리" : ctx ? "새로 저장할 그림 없음" : "확인 중…";
+      save.disabled = !ctx || (!total && !tidyN);
     };
     body.append(
       intro,
@@ -2155,6 +2200,8 @@
       ]),
       el("div", { class: "ios-group-label", text: "무엇을" }),
       el("div", { class: "ios-group" }, labelRows),
+      extraLabel,
+      extraGroup,
       el("div", { class: "ios-group-label", text: "나누는 방법" }),
       el("div", { class: "ios-group" }, [
         el("label", { class: "ios-row", for: "cx-char" }, [el("span", { class: "grow", text: "캐릭터별 폴더로 나누기" }), byChar]),
@@ -2166,16 +2213,225 @@
         el("label", { class: "ios-row", for: "cx-clean" }, [el("span", { class: "grow" }, [document.createTextNode("메타데이터 지운 사본"), el("small", { text: "바로 올려도 되는 파일" })]), clean]),
       ]),
       preview,
+      status,
     );
     body.addEventListener("change", update);
     update();
+    void exportContext().then((made) => {
+      ctx = made;
+      update();
+    });
     save.addEventListener("click", () => {
+      if (!ctx) return;
       const labels = ["pick", "hold", "reject"].filter((l) => boxes[l].checked);
       const list = inScope(onlyShown.checked).filter((e) => labels.includes(cullOf(e.id).label));
+      const go = list.filter((e) => goes(exportStatus(e, byChar.checked, ctx)));
+      const how = { byChar: byChar.checked, ctx };
+      const moving = moveMode.checked;
+      const opts = { ...how, clean: clean.checked, again: again.checked };
+      const tidyThem = ctx.dupes.length > 0 && tidy.checked;
       dialog.close();
-      if (moveMode.checked) void moveCulled(list, { byChar: byChar.checked });
-      else void exportCulled(list, { byChar: byChar.checked, clean: clean.checked });
+      void (async () => {
+        if (go.length) {
+          if (moving) await moveCulled(list, how);
+          else await exportCulled(list, opts);
+        }
+        if (tidyThem) {
+          const n = await trashCullDupes(ctx);
+          if (n) toast(`겹쳐 저장돼 있던 사본 ${n}장을 ${TRASH_FOLDER} 폴더로 보냈어요.`, "ok");
+        }
+      })();
     });
+  }
+
+  // ---- 이미 나눠 저장한 그림 (1.20.7) -----------------------------------
+  // 「폴더로 나눠 저장」 used to take every 채택/B컷 every time: a picture
+  // saved last time was saved again (Chrome names the second one "… (1)"),
+  // and a picture that already lives in _셀렉 (moved there, or brought back
+  // from there in 1.20.3) was copied onto itself. Now each picture is checked
+  // against the files in _셀렉 and against what was saved before (kv
+  // cullExports: name|size → "채택/김춘자"), and only new ones go.
+  const CULL_EXPORT_KV = "cullExports";
+  const CULL_EXPORT_MAX = 50000;
+  let cullExports = null;
+  const exportSig = (e) => (e.bytes ? pictureSig(e.name, e.bytes) : `id|${e.id}`);
+  const safeSeg = (text) => String(text || "").replace(/[\\/:*?"<>|]/g, "_").trim();
+  async function loadCullExports() {
+    if (cullExports) return cullExports;
+    let saved = null;
+    try {
+      saved = await LibDB.getKv(CULL_EXPORT_KV);
+    } catch (error) {
+      void error;
+    }
+    cullExports = new Map(saved && typeof saved === "object" ? Object.entries(saved) : []);
+    return cullExports;
+  }
+  function noteExported(entry, to) {
+    if (!cullExports) return;
+    const sig = exportSig(entry);
+    cullExports.delete(sig); // newest last
+    cullExports.set(sig, { to, at: Date.now() });
+    while (cullExports.size > CULL_EXPORT_MAX) cullExports.delete(cullExports.keys().next().value);
+  }
+  async function saveCullExports() {
+    if (cullExports) await LibDB.setKv(CULL_EXPORT_KV, Object.fromEntries(cullExports)).catch(() => {});
+  }
+  // _셀렉 sub-folders for a picture: ["채택", "김춘자"]
+  function cullDestOf(entry, byChar) {
+    const dest = [LABELS[cullOf(entry.id).label] || "기타"];
+    if (byChar) dest.push(safeSeg(entry.char) || "기타");
+    return dest;
+  }
+  // Where 다운로드/<저장 폴더> is inside the linked folder (null: not inside it).
+  function cullBaseParts() {
+    if (!state.root) return null;
+    const saveParts = state.saveFolder.split("/").filter(Boolean);
+    if (state.root.name === saveParts[saveParts.length - 1]) return [];
+    for (const e of onDisk(state.entries)) {
+      const rel = relSegments(e);
+      if (saveParts.every((part, i) => rel[i] === part)) return saveParts;
+    }
+    return null;
+  }
+  // Every picture file under _셀렉 → { byDir: "채택/김춘자" → (name → file), byStem }
+  // (lower case). null when the folder cannot be read.
+  async function scanCullFolder(base) {
+    const scan = { byDir: new Map(), byStem: new Map(), files: [] };
+    let dir;
+    try {
+      dir = await dirAt([...base, CULL_FOLDER]);
+    } catch (error) {
+      return error?.name === "NotFoundError" ? scan : null; // not made yet = nothing saved
+    }
+    try {
+      for await (const { path, handle } of walk(dir, "", { withCull: true })) {
+        const parts = path.split("/").filter(Boolean);
+        const name = parts.pop();
+        let size = -1;
+        try { size = (await handle.getFile()).size; } catch (error) { continue; }
+        const file = { dir: parts, name, handle, size };
+        scan.files.push(file);
+        const key = parts.join("/").toLowerCase();
+        if (!scan.byDir.has(key)) scan.byDir.set(key, new Map());
+        scan.byDir.get(key).set(name.toLowerCase(), file);
+        const stem = name.replace(/\.(png|webp)$/i, "").toLowerCase();
+        if (!scan.byStem.has(stem)) scan.byStem.set(stem, []);
+        scan.byStem.get(stem).push(file);
+      }
+    } catch (error) {
+      return null;
+    }
+    return scan;
+  }
+  async function exportContext() {
+    await loadCullExports();
+    const base = cullBaseParts();
+    let scan = null;
+    if (base) {
+      const got = await LibDB.within(scanCullFolder(base), 30000).catch(() => null);
+      scan = got === LibDB.TIMED_OUT ? null : got;
+    }
+    const nameCount = new Map();
+    for (const e of state.entries) {
+      const k = String(e.name).toLowerCase();
+      nameCount.set(k, (nameCount.get(k) || 0) + 1);
+    }
+    return { base, scan, nameCount, dupes: scan ? findCullDupes(base, scan) : [] };
+  }
+  // Where a picture stands against _셀렉:
+  //   there — the picture itself lives in that folder (never copied onto itself)
+  //   saved — a copy is there already, or was saved there before
+  //   new   — not there yet; `living`: it lives in another _셀렉 folder (its
+  //           label changed), `old`: a copy saved under another label before
+  //           (moved over instead of leaving a second copy behind)
+  function exportStatus(entry, byChar, ctx) {
+    const dest = cullDestOf(entry, byChar);
+    const destKey = dest.join("/");
+    const rel = state.root && entry.source !== "dropped" ? relSegments(entry) : [];
+    const at = rel.indexOf(CULL_FOLDER);
+    const living = at >= 0 ? rel.slice(at + 1, -1).join("/") : null;
+    if (living === destKey) return { kind: "there", dest, destKey };
+    const stem = safeSeg(entry.name).toLowerCase();
+    const inDir = (key) => {
+      const files = ctx.scan?.byDir.get(String(key).toLowerCase());
+      return (files && (files.get(`${stem}.webp`) || files.get(`${stem}.png`))) || null;
+    };
+    const copy = inDir(destKey);
+    // the same file, or a metadata-free copy of the only picture with that name
+    if (copy && (!entry.bytes || copy.size === entry.bytes || ctx.nameCount.get(String(entry.name).toLowerCase()) === 1)) return { kind: "saved", dest, destKey, copy, living };
+    const rec = cullExports?.get(exportSig(entry));
+    if (rec?.to === destKey) return { kind: "saved", dest, destKey, copy, living };
+    let old = null;
+    if (!living && ctx.scan) {
+      old = rec?.to ? inDir(rec.to) : null;
+      if (!old && entry.bytes) {
+        old = (ctx.scan.byStem.get(stem) || []).find((f) => f.size === entry.bytes && CULL_DIR_LABEL[f.dir[0]] && f.dir.join("/") !== destKey) || null;
+      }
+    }
+    return { kind: "new", dest, destKey, copy, living, old };
+  }
+  // Copies Chrome made by saving the same picture twice: "이름 (1).webp" next
+  // to "이름.webp", same size (the bytes are compared again before anything
+  // moves). A file the library itself points at is left alone.
+  function findCullDupes(base, scan) {
+    const live = new Set(state.entries.map((e) => e.id));
+    const out = [];
+    for (const files of scan.byDir.values()) {
+      for (const file of files.values()) {
+        const m = /^(.*) \(\d+\)(\.(?:png|webp))$/i.exec(file.name);
+        if (!m) continue;
+        const first = files.get(`${m[1]}${m[2]}`.toLowerCase());
+        if (!first || first.size !== file.size) continue;
+        if (live.has([state.root.name, ...base, CULL_FOLDER, ...file.dir, file.name].join("/"))) continue;
+        out.push({ file, first });
+      }
+    }
+    return out;
+  }
+  async function sameBytes(a, b) {
+    if (a.size !== b.size) return false;
+    const [x, y] = await Promise.all([a.arrayBuffer(), b.arrayBuffer()]);
+    const u = new Uint8Array(x);
+    const v = new Uint8Array(y);
+    for (let i = 0; i < u.length; i += 1) if (u[i] !== v[i]) return false;
+    return true;
+  }
+  // A file (path inside the linked folder) into _휴지통, keeping its folders.
+  async function trashAt(rel, handle = null) {
+    const base = saveBaseFor(rel);
+    const dir = await dirAt(rel.slice(0, -1));
+    const name = rel[rel.length - 1];
+    const keep = rel.slice(base.length, -1);
+    const to = await dirAt([...base, TRASH_FOLDER, ...keep], true);
+    const trashed = await freeName(to, name);
+    ownChange(rel, [...base, TRASH_FOLDER, ...keep, trashed]);
+    await moveFile(handle || (await dir.getFileHandle(name)), dir, name, to, trashed);
+  }
+  async function trashCullDupes(ctx) {
+    if (!ctx?.dupes?.length) return 0;
+    if (!(await ensureWritable())) {
+      toast("폴더를 고쳐도 된다는 허락이 있어야 겹친 사본을 정리할 수 있어요.", "warn");
+      return 0;
+    }
+    const sure = [];
+    for (const d of ctx.dupes) {
+      try {
+        if (await sameBytes(await d.file.handle.getFile(), await d.first.handle.getFile())) sure.push(d.file);
+      } catch (error) {
+        void error;
+      }
+    }
+    let n = 0;
+    for (const file of sure) {
+      try {
+        await trashAt([...ctx.base, CULL_FOLDER, ...file.dir, file.name], file.handle);
+        n += 1;
+      } catch (error) {
+        void error;
+      }
+    }
+    return n;
   }
 
   // ---- 이동: move the originals inside the linked folder ----------------------
@@ -2220,47 +2476,60 @@
     }
     return `${stem} [${Date.now()}]${ext}`;
   }
-  async function moveCulled(list, { byChar }) {
+  async function moveCulled(list, { byChar, ctx = null }) {
     if (cullNotReady()) return;
-    const movable = list.filter((e) => e.source !== "dropped");
-    if (!movable.length) {
+    ctx = ctx || (await exportContext());
+    const onDiskList = list.filter((e) => e.source !== "dropped");
+    if (!onDiskList.length) {
       toast("불러온 파일은 옮길 수 없어요. 복사를 골라 주세요.", "warn");
       return;
     }
-    const ok = await confirmDialog(`${movable.length}장을 옮길까요?`, `날짜 폴더에서 다운로드/${state.saveFolder}/${CULL_FOLDER}/ 아래 라벨${byChar ? " · 캐릭터" : ""} 폴더로 옮겨요. 되돌리려면 직접 옮겨야 해요.`, "옮기기");
+    // already in its folder: left where it is (it used to be "moved" onto
+    // itself and renamed to "이름 [2]")
+    const plan = onDiskList.map((entry) => ({ entry, st: exportStatus(entry, byChar, ctx) })).filter(({ st }) => st.kind !== "there");
+    const stay = onDiskList.length - plan.length;
+    if (!plan.length) {
+      toast(`옮길 그림이 없어요. ${stay}장은 이미 ${CULL_FOLDER} 폴더에 있어요.`, "ok");
+      return;
+    }
+    const ok = await confirmDialog(`${plan.length}장을 옮길까요?`, `날짜 폴더에서 다운로드/${state.saveFolder}/${CULL_FOLDER}/ 아래 라벨${byChar ? " · 캐릭터" : ""} 폴더로 옮겨요.${stay ? ` 이미 그 폴더에 있는 ${stay}장은 그대로 둬요.` : ""} 되돌리려면 직접 옮겨야 해요.`, "옮기기");
     if (!ok || !(await ensureWritable())) {
       if (ok) toast("폴더를 수정하도록 허락해야 옮길 수 있어요.", "warn");
       return;
     }
-    const safe = (text) => String(text || "").replace(/[\\/:*?"<>|]/g, "_").trim();
     // Keep the sorted folders next to the date folders, inside the save folder.
-    const saveParts = state.saveFolder.split("/").filter(Boolean);
-    const lead = relSegments(movable[0]);
-    const base = state.root.name === saveParts[saveParts.length - 1] ? []
-      : saveParts.every((part, i) => lead[i] === part) ? saveParts : [];
+    let base = ctx.base;
+    if (!base) {
+      const saveParts = state.saveFolder.split("/").filter(Boolean);
+      const lead = relSegments(plan[0].entry);
+      base = state.root.name === saveParts[saveParts.length - 1] ? []
+        : saveParts.every((part, i) => lead[i] === part) ? saveParts : [];
+    }
     let moved = 0;
+    let merged = 0;
     const failed = [];
-    for (let i = 0; i < movable.length; i += 1) {
-      const entry = movable[i];
-      toast(`옮기는 중… ${i + 1} / ${movable.length}`);
+    for (let i = 0; i < plan.length; i += 1) {
+      const { entry, st } = plan[i];
+      toast(`옮기는 중… ${i + 1} / ${plan.length}`);
       try {
         const rel = relSegments(entry);
         const from = await dirAt(rel.slice(0, -1));
         const handle = await from.getFileHandle(rel[rel.length - 1]);
-        const target = [...base, CULL_FOLDER, LABELS[cullOf(entry.id).label] || "기타"];
-        if (byChar) target.push(safe(entry.char) || "기타");
+        const target = [...base, CULL_FOLDER, ...st.dest];
+        // A copy saved there before (「복사」) that is the very same file: the
+        // library follows that copy and the original goes to _휴지통, instead
+        // of a second file "이름 [2]" next to it.
+        if (st.copy && !st.living && st.copy.size === entry.bytes && (await sameBytes(await handle.getFile(), await st.copy.handle.getFile()))) {
+          await trashAt(rel, handle);
+          await retarget(entry, [state.root.name, ...target, st.copy.name].join("/"));
+          noteExported(entry, st.destKey);
+          merged += 1;
+          continue;
+        }
         const to = await dirAt(target, true);
         const name = await freeName(to, rel[rel.length - 1]);
-        if (typeof handle.move === "function") {
-          await handle.move(to, name);
-        } else {
-          // Older Chrome: write a copy, then remove the original.
-          const data = await (await handle.getFile()).arrayBuffer();
-          const writable = await (await to.getFileHandle(name, { create: true })).createWritable();
-          await writable.write(data);
-          await writable.close();
-          await from.removeEntry(rel[rel.length - 1]);
-        }
+        ownChange(rel, [...target, name]);
+        await moveFile(handle, from, rel[rel.length - 1], to, name);
         const newPath = [state.root.name, ...target, name].join("/");
         const moved_ = { ...entry, id: newPath, path: newPath, downloadId: null };
         await LibDB.put(moved_);
@@ -2277,14 +2546,24 @@
           thumbUrls.delete(entry.id);
         }
         state.sel = state.sel.map((id) => (id === entry.id ? newPath : id));
+        noteExported(moved_, st.destKey);
+        // a copy left under its old label (복사 before the label changed)
+        if (st.old && st.old.size === entry.bytes) {
+          await trashAt([...base, CULL_FOLDER, ...st.old.dir, st.old.name], st.old.handle).catch(() => {});
+        }
         moved += 1;
       } catch (error) {
         failed.push(entry.name);
       }
     }
+    invalidateGroups();
+    dataVersion += 1;
     saveCull();
+    await saveCullExports();
     render();
-    if (moved) toast(`${moved}장을 ${CULL_FOLDER} 폴더로 옮겼어요${failed.length ? ` · ${failed.length}장은 못 옮겼어요` : ""}.`, failed.length ? "warn" : "ok");
+    const done = moved + merged;
+    const notes = [stay ? `이미 있던 ${stay}장은 그대로` : "", merged ? `${merged}장은 전에 복사해 둔 사본으로 합침` : "", failed.length ? `${failed.length}장은 못 옮겼어요` : ""].filter(Boolean).join(" · ");
+    if (done) toast(`${done}장을 ${CULL_FOLDER} 폴더로 옮겼어요${notes ? ` · ${notes}` : ""}.`, failed.length ? "warn" : "ok");
     else toast(`옮기지 못했어요${failed.length ? `: ${failed.slice(0, 2).join(", ")}${failed.length > 2 ? " …" : ""}` : ""}. 파일이 그 자리에 있는지 확인해 주세요.`, "warn");
   }
 
@@ -2735,15 +3014,50 @@
     menu.style.top = `${Math.min(y, window.innerHeight - r.height - 8)}px`;
   }
 
-  async function exportCulled(list, { byChar, clean }) {
+  async function exportCulled(list, { byChar, clean, again = false, ctx = null }) {
     if (cullNotReady()) return;
     if (!list.length) return;
+    ctx = ctx || (await exportContext());
+    const all = list.map((entry) => ({ entry, st: exportStatus(entry, byChar, ctx) }));
+    // found in _셀렉 but saved before this check existed: remembered from now on
+    for (const { entry, st } of all) if (st.kind === "saved" && st.copy) noteExported(entry, st.destKey);
+    const plan = all.filter(({ st }) => st.kind === "new" || (again && st.kind === "saved"));
+    const skipped = all.length - plan.length;
+    if (!plan.length) {
+      await saveCullExports();
+      toast(`새로 저장할 그림이 없어요. ${skipped}장은 전에 ${CULL_FOLDER} 폴더에 저장한 그림이에요.`, "ok");
+      return;
+    }
     let made = 0;
+    let relabeled = 0;
     let lastId = null;
     const missing = [];
-    for (let i = 0; i < list.length; i += 1) {
-      const entry = list[i];
-      toast(`폴더로 나눠 저장하는 중… ${i + 1} / ${list.length}`);
+    // The label changed since the last save (채택 → B컷): the old copy moves
+    // to the new folder instead of a second copy being saved there.
+    const relabel = plan.filter(({ st }) => st.kind === "new" && st.old);
+    if (relabel.length && (await ensureWritable())) {
+      for (const p of relabel) {
+        const { entry, st } = p;
+        try {
+          const fromParts = [...ctx.base, CULL_FOLDER, ...st.old.dir];
+          const from = await dirAt(fromParts);
+          const toParts = [...ctx.base, CULL_FOLDER, ...st.dest];
+          const to = await dirAt(toParts, true);
+          const name = await freeName(to, st.old.name);
+          ownChange([...fromParts, st.old.name], [...toParts, name]);
+          await moveFile(st.old.handle, from, st.old.name, to, name);
+          noteExported(entry, st.destKey);
+          p.done = true;
+          relabeled += 1;
+        } catch (error) {
+          void error; // saved as a new copy below
+        }
+      }
+    }
+    const rest = plan.filter((p) => !p.done);
+    for (let i = 0; i < rest.length; i += 1) {
+      const { entry, st } = rest[i];
+      toast(`폴더로 나눠 저장하는 중… ${i + 1} / ${rest.length}`);
       const file = await originalFile(entry, { ask: i === 0 || Boolean(state.root) });
       if (!file) {
         missing.push(entry.name);
@@ -2758,19 +3072,23 @@
           bytes = stripped.bytes;
         }
         const ext = NAIMeta.imageType(bytes) || "png";
-        const safe = (text) => String(text || "").replace(/[\\/:*?"<>|]/g, "_").trim();
-        const parts = [state.saveFolder, CULL_FOLDER, LABELS[cullOf(entry.id).label] || "기타"];
-        if (byChar) parts.push(safe(entry.char) || "기타");
-        const dl = await downloadBlob(new Blob([bytes], { type: `image/${ext}` }), `${parts.join("/")}/${safe(entry.name)}.${ext}`);
+        const parts = [state.saveFolder, CULL_FOLDER, ...st.dest];
+        // 「다시 저장」 replaces the copy that is there instead of adding "… (1)"
+        const overwrite = st.kind === "saved" && st.copy && st.copy.name.toLowerCase() === `${safeSeg(entry.name)}.${ext}`.toLowerCase();
+        const dl = await downloadBlob(new Blob([bytes], { type: `image/${ext}` }), `${parts.join("/")}/${safeSeg(entry.name)}.${ext}`, overwrite ? "overwrite" : "uniquify");
         if (!dl.ok) throw new Error("저장이 중단됐어요");
         lastId = dl.id;
+        noteExported(entry, st.destKey);
         made += 1;
       } catch (error) {
         missing.push(entry.name);
       }
     }
-    if (made) {
-      toast(`${made}장을 ${CULL_FOLDER} 폴더에 나눠 저장했어요${missing.length ? ` · ${missing.length}장은 원본을 못 찾았어요` : ""}.`, missing.length ? "warn" : "ok", lastId != null ? { label: "폴더에서 보기", run: () => chrome.downloads.show(lastId) } : null);
+    await saveCullExports();
+    const done = made + relabeled;
+    const notes = [skipped ? `전에 저장한 ${skipped}장은 건너뜀` : "", relabeled ? `라벨이 바뀐 ${relabeled}장은 사본을 새 폴더로 옮김` : "", missing.length ? `${missing.length}장은 원본을 못 찾았어요` : ""].filter(Boolean).join(" · ");
+    if (done) {
+      toast(`${done}장을 ${CULL_FOLDER} 폴더에 나눠 저장했어요${notes ? ` · ${notes}` : ""}.`, missing.length ? "warn" : "ok", lastId != null ? { label: "폴더에서 보기", run: () => chrome.downloads.show(lastId) } : null);
     } else if (missing.length) {
       toast("원본을 읽지 못해서 저장하지 못했어요. 왼쪽 아래에서 NovelAI 폴더를 연결해 주세요.", "warn");
     }
@@ -3954,10 +4272,10 @@
   function cleanFolder() {
     return `${state.saveFolder}/_메타없음/${today()}`;
   }
-  function downloadBlob(blob, filename) {
+  function downloadBlob(blob, filename, conflictAction = "uniquify") {
     const url = URL.createObjectURL(blob);
     return new Promise((resolve, reject) => {
-      chrome.downloads.download({ url, filename, saveAs: false, conflictAction: "uniquify" }, async (id) => {
+      chrome.downloads.download({ url, filename, saveAs: false, conflictAction }, async (id) => {
         const err = chrome.runtime.lastError;
         if (err || id == null) {
           URL.revokeObjectURL(url);
