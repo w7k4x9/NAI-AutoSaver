@@ -4077,6 +4077,133 @@
     return writeProgress();
   }
 
+  // --- 폴더 스캔: 실제 저장 폴더(예: 다운로드\NovelAI)의 파일 수를 세어 진행도에 반영 ---
+  const SCAN_SKIP_DIRS = new Set(["_셀렉", "_휴지통", "_메타없음"]);
+
+  function stripSaveCounter(name) {
+    let s = String(name || "");
+    for (;;) {
+      let t = s
+        .replace(/\s*\(\d+\)$/, "")
+        .replace(/\s*\[\d+\]$/, "")
+        .replace(/\s*-\s*(복사본|사본|copy)$/i, "");
+      if (t === s && /[)\]]_\d+$/.test(s)) t = s.replace(/_\d+$/, "");
+      if (t === s) return s;
+      s = t;
+    }
+  }
+
+  function normalizeScanKey(name) {
+    return stripSaveCounter(name).replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  async function countImagesInDirectory(dirHandle) {
+    const counts = new Map();
+    let totalFiles = 0;
+    async function walk(handle) {
+      for await (const [name, entry] of handle.entries()) {
+        if (name.startsWith(".")) continue;
+        if (entry.kind === "directory") {
+          if (SCAN_SKIP_DIRS.has(name)) continue;
+          try {
+            await walk(entry);
+          } catch (error) {
+            console.warn("폴더 스캔 중 하위 폴더 접근 실패:", name, error);
+          }
+        } else if (/\.(png|webp)$/i.test(name)) {
+          totalFiles += 1;
+          const stem = name.replace(/\.(png|webp)$/i, "");
+          const key = normalizeScanKey(stem);
+          if (key) counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+    }
+    await walk(dirHandle);
+    return { counts, totalFiles };
+  }
+
+  let folderScanning = false;
+  async function scanFolderIntoQueueProgress() {
+    if (queueRun.active || folderScanning) {
+      if (queueRun.active) setStatus("생성 중에는 폴더를 스캔할 수 없어요.", "warn");
+      return;
+    }
+    await loadQueueState();
+    if (!queueState.items.length) {
+      setStatus("먼저 대기열에 항목을 넣어 주세요.", "warn");
+      return;
+    }
+    if (typeof window.showDirectoryPicker !== "function") {
+      setStatus("이 브라우저에서는 폴더 스캔 기능을 지원하지 않아요.", "warn");
+      return;
+    }
+
+    let dirHandle;
+    try {
+      dirHandle = await window.showDirectoryPicker({
+        id: "nai-autosaver-queue-scan",
+        mode: "read",
+        startIn: "downloads",
+      });
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      setStatus(`폴더를 열지 못했어요: ${error?.message || error}`, "warn");
+      return;
+    }
+
+    folderScanning = true;
+    if (ui.queueScanButton) ui.queueScanButton.disabled = true;
+    setStatus(`「${dirHandle.name}」 폴더를 스캔하는 중이에요…`, "info");
+
+    try {
+      const { counts, totalFiles } = await countImagesInDirectory(dirHandle);
+      const remaining = new Map(counts);
+      const keys = Store.progressKeys(queueState.items);
+      const nextProgress = {};
+      let doneItems = 0;
+      let partialItems = 0;
+      let totalLeft = 0;
+
+      queueState.items.forEach((item, i) => {
+        const target = item.count || 0;
+        const sanitizedKey = normalizeScanKey(Store.sanitizeFileName(item.title, ""));
+        const rawKey = normalizeScanKey(Store.normalizeTitle(item.title, ""));
+        const matchKey = (sanitizedKey && remaining.has(sanitizedKey)) ? sanitizedKey : rawKey;
+        const avail = matchKey ? (remaining.get(matchKey) || 0) : 0;
+        const used = Math.min(target, avail);
+        if (used > 0) {
+          nextProgress[keys[i]] = used;
+          remaining.set(matchKey, Math.max(0, avail - used));
+          if (used >= target) doneItems += 1;
+          else partialItems += 1;
+        }
+        totalLeft += Math.max(0, target - used);
+      });
+
+      queueState.options.progress = nextProgress;
+      queueState.options.resume = null;
+      await persistQueueState();
+
+      logEvent("info", `폴더 스캔 반영 (${dirHandle.name}) · 전체 ${totalFiles}장 확인 · 완료 ${doneItems}개 · 일부 ${partialItems}개 · 남은 ${totalLeft}장`);
+
+      if (totalLeft === 0) {
+        setStatus(`폴더 스캔 완료 (${dirHandle.name}) · 대기열 ${queueState.items.length}개 항목이 모두 목표 장수 이상이에요.`, "ok");
+      } else if (doneItems > 0 || partialItems > 0) {
+        const parts = [];
+        if (doneItems > 0) parts.push(`완료 ${doneItems}개 건너뜀`);
+        if (partialItems > 0) parts.push(`일부 완료 ${partialItems}개`);
+        setStatus(`폴더 스캔 완료 (${dirHandle.name}) · ${parts.join(" · ")} · 남은 ${totalLeft}장 (「이어서 생성」을 눌러 주세요)`, "ok");
+      } else {
+        setStatus(`폴더 스캔 완료 (${dirHandle.name}) · 대기열과 일치하는 기존 이미지가 없어요 (${totalFiles.toLocaleString("ko-KR")}장 확인).`, "info");
+      }
+    } catch (error) {
+      setStatus(`폴더 스캔 중 오류가 났어요: ${error?.message || error}`, "warn");
+    } finally {
+      folderScanning = false;
+      renderControls();
+    }
+  }
+
   function getItemIndexById(id) {
     return queueState.items.findIndex((item) => item.id === id);
   }
@@ -7863,6 +7990,9 @@
     if (ui.queueAddButton) {
       ui.queueAddButton.disabled = running;
     }
+    if (ui.queueScanButton) {
+      ui.queueScanButton.disabled = running || folderScanning || queueState.items.length === 0;
+    }
     if (ui.queueClearButton) {
       ui.queueClearButton.disabled = running || queueState.items.length === 0;
     }
@@ -10056,6 +10186,7 @@
               </div>
 
               <div class="ias-tb-actions" data-for="queue">
+                <button class="ias-tb-text ias-queue-scan" type="button" title="다운로드/NovelAI 폴더를 스캔해 이미 뽑은 장수를 반영해요 (목표 장수가 찬 항목은 건너뛰어요)">폴더 스캔</button>
                 <button class="ias-tb-text ias-queue-select" type="button" aria-pressed="false" title="여러 항목을 골라서 한꺼번에 지워요">선택</button>
                 <button class="ias-tb-icon ias-queue-add" type="button" data-tour="queue-add" aria-label="지금 NovelAI 프롬프트로 항목 추가" title="지금 NovelAI 프롬프트로 항목 추가">${PLUS_ICON}</button>
                 <div class="ias-menu-wrap">
@@ -10454,6 +10585,7 @@
       if (!queueRun.active) void startQueueRun({ resume: false });
     });
     ui.queueAddButton.addEventListener("click", () => void addQueueItem());
+    ui.queueScanButton?.addEventListener("click", () => void scanFolderIntoQueueProgress());
     ui.queueSelectButton?.addEventListener("click", () => setQueueSelectMode(!queueSelect.on));
     ui.queueClearButton.addEventListener("click", () => void clearQueue());
     ui.loopToggle.addEventListener("change", () => void toggleQueueLoop());
@@ -10759,6 +10891,7 @@
       autoButton: panelShadow.querySelector(".ias-auto"),
       queueCount: panelShadow.querySelector(".ias-queue-count"),
       queueAddButton: panelShadow.querySelector(".ias-queue-add"),
+      queueScanButton: panelShadow.querySelector(".ias-queue-scan"),
       queueSelectButton: panelShadow.querySelector(".ias-queue-select"),
       queueList: panelShadow.querySelector(".ias-queue-list"),
       queueEditor: panelShadow.querySelector(".ias-qeditor"),
